@@ -44,6 +44,8 @@ const EMPTY = {
   // When a sequence's steps are edited/reordered, do prospects already enrolled
   // get the change ('live') or stay on the version they started ('freeze')?
   sequence_edit_propagation: 'live',
+  // Limits on research Claude saves through the GoWarm MCP tools (org-only).
+  agent_research: { connection_note_max: null },
 };
 
 export default function OAProspectingSkillConfig() {
@@ -212,6 +214,10 @@ export default function OAProspectingSkillConfig() {
           <RecencyEditor
             value={config.hook_recency_days}
             onChange={(v) => update({ hook_recency_days: v })}
+          />
+          <AgentResearchEditor
+            value={config.agent_research}
+            onChange={(v) => update({ agent_research: v })}
           />
         </>
       )}
@@ -604,6 +610,37 @@ function CaseStudyEditor({ items, onChange }) {
           + Add case study
         </button>
       </div>
+    </div>
+  );
+}
+
+// Limits for drafts Claude saves through the GoWarm MCP tools
+// (prospecting_config.agent_research). Kept separate from the outreach caps
+// above: those govern GoWarm's own skill drafts, this one only Claude's
+// connection notes. Server clamps to 300 and treats blank as the default 200.
+const CONNECTION_NOTE_DEFAULT = 200;
+const CONNECTION_NOTE_CEILING = 300;
+function AgentResearchEditor({ value, onChange }) {
+  const v = value && typeof value === 'object' ? value : {};
+  const current = v.connection_note_max;
+  return (
+    <div style={{ marginBottom: 22 }}>
+      <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 4 }}>Claude research (MCP)</div>
+      <div style={{ fontSize: 12, color: '#9ca3af', marginBottom: 6 }}>
+        Maximum characters in a LinkedIn connection note that Claude saves through the GoWarm
+        connector. Applies only to Claude's notes, not to GoWarm's own drafts.
+        Blank = default ({CONNECTION_NOTE_DEFAULT}); LinkedIn's own limit is {CONNECTION_NOTE_CEILING}.
+      </div>
+      <input
+        type="number" min="1" max={CONNECTION_NOTE_CEILING}
+        value={current == null ? '' : current}
+        onChange={(e) => {
+          const n = parseInt(e.target.value, 10);
+          onChange({ ...v, connection_note_max: Number.isFinite(n) && n > 0 ? Math.min(n, CONNECTION_NOTE_CEILING) : null });
+        }}
+        style={{ fontSize: 13, padding: '6px 10px', border: '1px solid #d1d5db', borderRadius: 6, width: 100 }}
+      />
+      <span style={{ fontSize: 12, color: '#6b7280', marginLeft: 8 }}>characters</span>
     </div>
   );
 }

@@ -12,6 +12,7 @@ import { csvExport, EXPORT_COLUMNS } from './csvUtils';
 import CSVImportModal from './CSVImportModal';
 import StrapPanel from './StrapPanel';
 import { OrgChartPanel } from './OrgChartPanel';
+import AccountResearchPanel from './AccountResearchPanel';
 import './AccountsView.css';
 
 const EDITABLE_FIELDS = {
@@ -787,6 +788,9 @@ function AccountsView({ openAccountId = null, onAccountOpened = null }) {
 
               {/* ── 6. Prospecting ─────────────────────────────────── */}
               <AccountProspectingSection accountId={selectedAccount.id} />
+
+              {/* ── 6b. Research from Claude (hidden when there is none) ── */}
+              <AccountResearchPanel accountId={selectedAccount.id} />
 
               {/* ── 7. Coverage Scorecard ──────────────────────────── */}
               <div className="detail-section">

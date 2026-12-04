@@ -4,6 +4,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import LinkedInDataDrawer from '../LinkedInDataDrawer';
 import PersonalizeProvenanceFooter from '../PersonalizeProvenanceFooter';
+import SourceChips from '../SourceChips';
 
 // ── AI rationale block ────────────────────────────────────────────────────────
 // Renders the skill's rep-facing reasoning (why this hook / angle) and any
@@ -27,6 +28,26 @@ function AiRationaleBlock({ sources }) {
           <span style={{ fontWeight: 700 }}>⚠️ AI caveats:</span> {confidence}
         </div>
       )}
+    </div>
+  );
+}
+
+// ── Claude provenance ─────────────────────────────────────────────────────────
+// Drafts Claude saved through the GoWarm MCP tools (2026_148). The firer
+// snapshots the research sources onto personalize_sources with
+// engine 'claude_mcp', so the rep can check what the note rests on before
+// sending. Renders nothing for GoWarm's own drafts.
+function ClaudeSourcesBlock({ sources }) {
+  if (sources?.engine !== 'claude_mcp') return null;
+  const list = Array.isArray(sources.researchSources) ? sources.researchSources : [];
+  return (
+    <div style={{ marginTop: 6, padding: '8px 10px', background: '#eef2ff', border: '1px solid #c7d2fe', borderRadius: 6 }}>
+      <div style={{ fontSize: 12, color: '#3730a3', fontWeight: 700 }}>
+        ✍️ Written by Claude{sources.savedAt ? ` · ${new Date(sources.savedAt).toLocaleDateString()}` : ''}
+      </div>
+      {list.length > 0
+        ? <SourceChips sources={list} label="Based on" />
+        : <div style={{ fontSize: 11, color: '#6b7280', marginTop: 4 }}>No sources were saved with this draft.</div>}
     </div>
   );
 }
@@ -357,6 +378,7 @@ function DraftCard({ draft, subject, body, isOpen, sending, sendError, onToggle,
                 )}
                 {/* Skill rationale + caveats — the rep's decision inputs */}
                 <AiRationaleBlock sources={draft.personalizeSources} />
+                <ClaudeSourcesBlock sources={draft.personalizeSources} />
               </div>
               </div>
               {drawerVisible && (
@@ -434,6 +456,7 @@ function DraftCard({ draft, subject, body, isOpen, sending, sendError, onToggle,
               )}
               {/* Skill rationale + caveats — same decision inputs as email */}
               <AiRationaleBlock sources={draft.personalizeSources} />
+              <ClaudeSourcesBlock sources={draft.personalizeSources} />
               {draft.prospect?.linkedinUrl || draft.prospect?.linkedin_url ? (
                 <a
                   href={draft.prospect.linkedinUrl || draft.prospect.linkedin_url}

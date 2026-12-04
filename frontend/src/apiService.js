@@ -525,6 +525,12 @@ twilio: {
   accountProspecting: {
     getOverview: (accountId) => api.get(`/accounts/${accountId}/prospecting`),
     getCoverage: (accountId, playbookId) => api.get(`/accounts/${accountId}/coverage?playbookId=${playbookId}`),
+    // Account research Claude saved through the GoWarm MCP tools (2026_148),
+    // for the account panel. The Research Queue calls the review endpoints
+    // through apiFetch like the rest of that screen.
+    getResearch:     (accountId)          => api.get(`/accounts/${accountId}/research`),
+    approveResearch: (researchId)         => api.post(`/accounts/research/${researchId}/approve`),
+    rejectResearch:  (researchId, reason) => api.post(`/accounts/research/${researchId}/reject`, { reason }),
   },
 
   unifiedActions: {
