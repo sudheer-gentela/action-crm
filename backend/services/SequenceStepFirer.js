@@ -1089,6 +1089,47 @@ async function pauseThreadBlocked(client, info) {
 // Only LinkedIn is inferred here; other channels return their explicit value.
 // Best-effort: any lookup failure returns null, which keeps the safe
 // human-actioned draft path — never an accidental auto-send.
+// ── Claude's drafts (2026_148) ───────────────────────────────────────────────
+// Claude writes a connection note and a post-accept follow-up per prospect
+// (prospects.agent_drafts, via the MCP save_prospect_drafts tool). When that
+// LinkedIn step comes due, its text becomes the queue draft — instead of the
+// template or any eager AI text — and:
+//   • no just-in-time AI call is made for it (Claude already wrote it);
+//   • the extension auto-send gate is bypassed: Claude's notes always go to
+//     the human draft queue, whatever the org/rep auto-connect setting.
+// The sources it relied on are snapshotted onto personalize_sources (same
+// camelCase keys the dispatcher uses: stepIntent, rationale), so the draft
+// card shows them and the log row keeps an unchanging record.
+const AGENT_DRAFT_INTENTS = new Set(['connection_request', 'post_accept_message']);
+
+async function agentDraftFor(client, prospect, intent) {
+  if (!prospect || !AGENT_DRAFT_INTENTS.has(intent)) return null;
+  const d = prospect.agent_drafts && typeof prospect.agent_drafts === 'object'
+    ? prospect.agent_drafts[intent] : null;
+  if (!d || typeof d.body !== 'string' || !d.body.trim()) return null;
+  const ids = Array.isArray(d.source_ids) ? d.source_ids.filter(Number.isInteger) : [];
+  let researchSources = [];
+  if (ids.length) {
+    researchSources = (await client.query(
+      `SELECT id, url, title, publisher, source_type
+         FROM research_sources WHERE org_id = $1 AND id = ANY($2::int[]) ORDER BY id`,
+      [prospect.org_id, ids]
+    )).rows.map(r => ({ id: r.id, url: r.url, title: r.title, publisher: r.publisher, sourceType: r.source_type }));
+  }
+  return {
+    body: d.body,
+    sources: {
+      engine: 'claude_mcp',
+      stepIntent: intent,
+      rationale: d.rationale || null,
+      confidenceNotes: null,
+      researchSources,
+      savedAt: d.saved_at || null,
+      mcpClient: d.mcp_client || null,
+    },
+  };
+}
+
 async function resolveEffectiveLinkedinIntent(step, enrollment) {
   if (step.channel !== 'linkedin') return step.step_intent || null;
   if (step.step_intent) return step.step_intent;          // explicit override wins
@@ -1644,6 +1685,16 @@ const SequenceStepFirer = {
             // first-touch connection request).
             const effectiveIntent = await resolveEffectiveLinkedinIntent(step, enrollment);
 
+            // 2026_148: Claude's draft for this LinkedIn step, if any. It wins
+            // over the template and any eager AI text (see agentDraftFor).
+            const agentDraft = step.channel === 'linkedin'
+              ? await agentDraftFor(client, prospect, effectiveIntent)
+              : null;
+            if (agentDraft) {
+              body = agentDraft.body;
+              personalizeSourcesJson = JSON.stringify(agentDraft.sources);
+            }
+
             // ── LinkedIn connection-request DAILY CAP ────────────────────────
             // Fire-time enforcement, symmetric with the email mailbox limit.
             // Applies to BOTH paths below (extension auto-send and human draft)
@@ -1686,7 +1737,9 @@ const SequenceStepFirer = {
             // actioned draft path even when the org auto-send toggle is ON. A
             // step-level "Send" / "Inherit" that resolves to false auto-sends when
             // the gate is enabled; if the gate is off it falls through to a draft.
-            if (step.channel === 'linkedin' && effectiveIntent === 'connection_request' && !effectiveRequireApproval) {
+            // Claude's notes never auto-send: agreed that everything Claude
+            // writes is approved by a person first (agentDraft → human draft).
+            if (step.channel === 'linkedin' && effectiveIntent === 'connection_request' && !effectiveRequireApproval && !agentDraft) {
               let gate = { enabled: false };
               try {
                 gate = await LinkedInAutomationConfig.resolveForUser(client, {
@@ -1823,8 +1876,11 @@ const SequenceStepFirer = {
 
             // JIT personalisation: this draft is being created right now, so
             // personalise it now (with the freshest engagement history) unless
-            // it was already personalised eagerly at activation.
-            applyPersonalised(await ensureStepPersonalized(client, enrollment, step.channel));
+            // it was already personalised eagerly at activation — or Claude
+            // already wrote it (no server-side AI for agent drafts).
+            if (!agentDraft) {
+              applyPersonalised(await ensureStepPersonalized(client, enrollment, step.channel));
+            }
 
             // ── Fetch sender for signature + display_name ─────────────────
             // Client sender if the prospect belongs to a client, else rep's sender.

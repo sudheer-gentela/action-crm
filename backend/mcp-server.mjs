@@ -1105,8 +1105,208 @@ async function buildServer(auth) {
     },
   );
 
-  // --- Agent research WRITE TIER (Phase 3): upsert_account_research,
-  //     upsert_prospect, save_prospect_drafts, add_prospects_to_campaign. ---
+  // ── Agent research: write tools (2026_148) ────────────────────────────────────
+  // Claude saves; GoWarm checks and stores — never sends. Everything lands as a
+  // draft a person approves in GoWarm: account research, prospect research,
+  // each LinkedIn message. All four re-check the write scope (when configured)
+  // and the Prospecting module, act as the token's user in that user's org,
+  // and return every problem at once so Claude can fix and retry in one go.
+  //
+  // mcp_client (which MCP client wrote a row) is stored as NULL until the
+  // trial shows which token claim names the client — see claimNames() above.
+  const MCP_CLIENT = null;
+
+  const writeGate = async () => {
+    if (!actor) return fail('No GoWarmCRM user found for this session.');
+    if (WRITE_SCOPE && !tokenHasScope(auth, WRITE_SCOPE)) {
+      return fail(`This connection is not authorised to make changes. Reconnect and grant the "${WRITE_SCOPE}" permission.`);
+    }
+    if (!(await hasProspectingModule(actor))) {
+      return fail('The Prospecting module is not enabled for this user or org.');
+    }
+    return null;
+  };
+
+  // Service refusals → one readable message: the summary, each error, and any
+  // candidate accounts to choose between.
+  const failFrom = (out) => {
+    const lines = [out.message];
+    for (const e of out.errors || []) lines.push(`- ${e}`);
+    for (const c of out.candidates || []) lines.push(`- candidate: account_id ${c.id} — ${c.name} (${c.domain || 'no domain'}), ${c.prospect_count} prospects`);
+    return fail(lines.join('\n'));
+  };
+  const done = (out) => {
+    if (!out.ok) return failFrom(out);
+    delete out.ok;
+    return ok(out);
+  };
+
+  // Required fields inside sources/signals are checked by agentChecks, not by
+  // the schema: a schema failure reports only the first problem, while the
+  // checks list every one so Claude can fix them all in one retry.
+  const sourceSchema = z.object({
+    ref: z.string().optional().describe('Required. Your short label for this source, e.g. "s1". Signals cite it with source_ref.'),
+    url: z.string().optional().describe('Required. The page URL (http/https).'),
+    title: z.string().optional(),
+    publisher: z.string().optional(),
+    published_at: z.string().optional().describe('YYYY-MM-DD, if the page shows one.'),
+    excerpt: z.string().optional().describe('Max 300 characters: a short paraphrase or brief quote, never paragraphs.'),
+    source_type: z.enum(['news', 'company_site', 'press_release', 'job_post', 'linkedin', 'filing', 'other']).optional(),
+    retrieved_at: z.string().optional().describe('ISO time you read the page.'),
+  });
+
+  tool(
+    'upsert_account_research',
+    {
+      title: 'Save account research (brief, sources, why-now signals)',
+      description:
+        'Saves your research on a company as a draft for review: a brief, the sources it rests on, and why-now signals. ' +
+        'Every signal must cite a source from this call (source_ref). Use catalog signal keys from get_drafting_rules where they fit. ' +
+        'Signals are HELD and published to the account only when a person approves the research in GoWarm. ' +
+        'Saving again replaces a run still waiting for review; an approved run stays in force until a newer one is approved. ' +
+        'The account is matched by domain (or account_id); if none matches it is created — pass company_name for that.',
+      inputSchema: {
+        domain: z.string().trim().max(500).optional().describe("Company website domain, e.g. smartling.com."),
+        account_id: z.number().int().positive().optional().describe('Use when get_account_context returned several candidates.'),
+        company_name: z.string().trim().max(255).optional().describe('Required when the company is new to GoWarm.'),
+        brief: z.string().describe('The research brief (max 20,000 characters).'),
+        sources: z.array(sourceSchema).max(50).describe('1–50 sources.'),
+        signals: z.array(z.object({
+          key: z.string().optional().describe('Required. snake_case; a catalog key when one fits.'),
+          label: z.string().optional().describe('Required when the key is not in the catalog.'),
+          value: z.unknown().describe("The signal's value, in the catalog value_shape for catalog keys."),
+          observed_at: z.string().optional().describe('When it happened / was observed (ISO).'),
+          confidence: z.enum(['high', 'medium', 'low']).optional(),
+          source_ref: z.string().optional().describe('Required. ref of the source in this call that shows it.'),
+        })).max(25).optional(),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async (args) => {
+      const gate = await writeGate();
+      if (gate) return gate;
+      try {
+        return done(await AgentResearchService.saveAccountResearch({
+          actor, mcpClient: MCP_CLIENT,
+          accountId: args.account_id || null, domain: args.domain || null, companyName: args.company_name || null,
+          brief: args.brief, sources: args.sources, signals: args.signals || [],
+        }));
+      } catch (err) {
+        console.error('[mcp:upsert_account_research]', err.message);
+        return fail('Failed to save the account research.');
+      }
+    },
+  );
+
+  tool(
+    'upsert_prospect',
+    {
+      title: 'Add or update a prospect (with research)',
+      description:
+        'Adds a person at a researched company, or updates them if already in GoWarm (matched by LinkedIn profile URL, then email). ' +
+        "On a match the rep's data wins: blanks are filled, nothing is overwritten; a prospect owned by another rep is returned unchanged. " +
+        'New prospects need research_notes (why this person, the angle) and at least one source. ' +
+        'The research waits for review in GoWarm; it is not saved once approved, past the research stages, or while you have too many waiting. ' +
+        "linkedin_status 'verified' = you found their /in/ profile (pass linkedin_url); 'search' = not confirmed (pass linkedin_search_url).",
+      inputSchema: {
+        domain: z.string().trim().max(500).optional().describe("Company website domain (or account_id)."),
+        account_id: z.number().int().positive().optional(),
+        company_name: z.string().trim().max(255).optional().describe('Required if the company is new to GoWarm.'),
+        first_name: z.string().trim().max(100).optional().describe('Required for a new prospect.'),
+        last_name: z.string().trim().max(100).optional().describe('Required for a new prospect.'),
+        title: z.string().trim().max(255).optional(),
+        email: z.string().trim().max(255).optional(),
+        linkedin_status: z.enum(['verified', 'search']),
+        linkedin_url: z.string().trim().max(1000).optional().describe('https://www.linkedin.com/in/<slug> — with verified only.'),
+        linkedin_search_url: z.string().trim().max(1000).optional().describe('A linkedin.com search URL — with search only.'),
+        approach_role: z.enum(['champion', 'economic_buyer', 'technical_evaluator', 'referral_path']),
+        research_notes: z.string().max(8000).optional().describe('Why this person and the angle. Required for a new prospect.'),
+        sources: z.array(sourceSchema).max(20).optional().describe('Sources for this person (at least one for a new prospect).'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const gate = await writeGate();
+      if (gate) return gate;
+      try {
+        const { domain, account_id, company_name, ...fields } = args;
+        return done(await AgentResearchService.upsertProspect({
+          actor, mcpClient: MCP_CLIENT,
+          accountId: account_id || null, domain: domain || null, companyName: company_name || null,
+          ...fields,
+        }));
+      } catch (err) {
+        console.error('[mcp:upsert_prospect]', err.message);
+        return fail('Failed to save the prospect.');
+      }
+    },
+  );
+
+  tool(
+    'save_prospect_drafts',
+    {
+      title: 'Save LinkedIn drafts for a prospect',
+      description:
+        'Saves the LinkedIn connection note and the follow-up sent after they accept, for a prospect you own. ' +
+        'Checked against get_drafting_rules: length limits, banned phrases, required disclaimers, no {{merge tokens}}. ' +
+        "Don't sign off — the follow-up gets the sender's signature automatically. Saving again replaces earlier drafts, " +
+        'until a step is already in the approval queue (then the rep edits it in GoWarm). Nothing is sent: each draft goes to the ' +
+        'approval queue when the sequence reaches that step.',
+      inputSchema: {
+        prospect_id: z.number().int().positive(),
+        connection_note: z.string().max(2000).describe('The connection request note.'),
+        follow_up: z.string().max(5000).describe('The first message after they accept.'),
+        rationale: z.string().max(1000).optional().describe('One or two lines on why this angle; shown to the rep.'),
+        source_ids: z.array(z.number().int().positive()).max(20).optional()
+          .describe('ids of sources (from upsert_account_research / upsert_prospect) the drafts rely on; shown to the rep as chips.'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const gate = await writeGate();
+      if (gate) return gate;
+      try {
+        return done(await AgentResearchService.saveProspectDrafts({
+          actor, mcpClient: MCP_CLIENT, prospectId: args.prospect_id,
+          connectionNote: args.connection_note, followUp: args.follow_up,
+          rationale: args.rationale || null, sourceIds: args.source_ids || [],
+        }));
+      } catch (err) {
+        console.error('[mcp:save_prospect_drafts]', err.message);
+        return fail('Failed to save the drafts.');
+      }
+    },
+  );
+
+  tool(
+    'add_prospects_to_campaign',
+    {
+      title: 'Add prospects to a campaign (no sending)',
+      description:
+        'Adds your prospects to a campaign you own (or any campaign, if you are an admin). Does NOT enroll or send: the rep approves ' +
+        'the research and activates the campaign in GoWarm. The campaign\'s sequence must have server-side AI off and LinkedIn ' +
+        'connection + post-accept steps. Prospects are skipped (with a reason) if not yours, in another campaign, enrolled, ' +
+        'past research, research rejected, LinkedIn not verified, or without saved drafts.',
+      inputSchema: {
+        campaign_id: z.number().int().positive().describe('From list_campaigns.'),
+        prospect_ids: z.array(z.number().int().positive()).min(1).max(100),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const gate = await writeGate();
+      if (gate) return gate;
+      try {
+        const subordinateIds = await safeSubordinates(actor.orgId, actor.userId);
+        return done(await AgentResearchService.addProspectsToCampaign({
+          actor, campaignId: args.campaign_id, prospectIds: args.prospect_ids, subordinateIds,
+        }));
+      } catch (err) {
+        console.error('[mcp:add_prospects_to_campaign]', err.message);
+        return fail('Failed to add the prospects to the campaign.');
+      }
+    },
+  );
 
   return server;
 }

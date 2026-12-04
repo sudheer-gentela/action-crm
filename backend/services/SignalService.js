@@ -49,7 +49,9 @@ const VALID_CONFIDENCE   = new Set(['high', 'medium', 'low']);
 
 // Canonical adapter names (documented, not CHECKed — new adapters need no
 // migration). 'rep' is special-cased by reconciliation.
-const KNOWN_SOURCES = new Set(['list', 'enrichment', 'extension', 'webhook', 'rep', 'dataset', 'system']);
+// 'agent_research' (2026_148): why-now signals Claude found and a person
+// approved with the account research; they carry source_id.
+const KNOWN_SOURCES = new Set(['list', 'enrichment', 'extension', 'webhook', 'rep', 'dataset', 'system', 'agent_research']);
 
 const CONFIDENCE_RANK = { high: 3, medium: 2, low: 1 };
 
@@ -117,13 +119,18 @@ function rowToSignal(row, now = new Date()) {
  * @param {Date|string} [opts.observedAt=now]
  * @param {string} [opts.confidence]  - high|medium|low; defaults: rep→high, else medium
  * @param {boolean} [opts.force=false] - bypass reconciliation (repair path)
+ * @param {number} [opts.sourceId]    - research_sources.id (agent research only).
+ *                                      Every write sets entity_signals.source_id,
+ *                                      so a later write from any other source
+ *                                      clears it — the row never points at a
+ *                                      page that no longer explains its value.
  * @param {object} [opts.client]
- * @returns {Promise<{written: boolean, reason?: string, signal?: object}>}
+ * @returns {Promise<{written: boolean, reason?: string, id?: number, signal?: object}>}
  */
 async function writeSignal(opts) {
   const {
     orgId, entityType, entityId, key, value, source,
-    observedAt, confidence, force = false, client,
+    observedAt, confidence, force = false, sourceId = null, client,
   } = opts || {};
 
   if (!orgId || !key || !source) {
@@ -173,28 +180,30 @@ async function writeSignal(opts) {
   const { rows } = await exec.query(
     `
     INSERT INTO entity_signals
-      (org_id, entity_type, entity_id, key, signal_def_id, value, source, observed_at, confidence)
+      (org_id, entity_type, entity_id, key, signal_def_id, value, source, observed_at, confidence, source_id)
     VALUES ($1, $2, $3, $4::varchar,
             (SELECT id FROM signal_defs WHERE org_id = $1 AND key = $4::varchar),
-            $5, $6, $7, $8)
+            $5, $6, $7, $8, $9)
     ON CONFLICT (org_id, entity_type, entity_id, key)
     DO UPDATE SET
       value         = EXCLUDED.value,
       source        = EXCLUDED.source,
       observed_at   = EXCLUDED.observed_at,
       confidence    = EXCLUDED.confidence,
-      signal_def_id = EXCLUDED.signal_def_id
+      signal_def_id = EXCLUDED.signal_def_id,
+      source_id     = EXCLUDED.source_id
     RETURNING *
     `,
     [orgId, entityType, entityId, key,
      value === undefined ? null : JSON.stringify(value),
-     source, effObservedAt, effConfidence]
+     source, effObservedAt, effConfidence, sourceId || null]
   );
 
   // Re-shape without TTL context (write path doesn't join defs).
   const row = rows[0];
   return {
     written: true,
+    id: row.id,
     signal: rowToSignal({ ...row, ttl_days: null }),
   };
 }

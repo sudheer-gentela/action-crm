@@ -42,7 +42,11 @@ const ResearchPipeline        = require('../services/research/ResearchPipelineSe
 // Service validation errors (400/404/409) go back as-is; anything else is a 500.
 function sendResearchError(res, err, fallback, label) {
   if (err && [400, 404, 409].includes(err.statusCode)) {
-    return res.status(err.statusCode).json({ error: { message: err.message, code: err.code } });
+    // details: extra ids the screen needs to act on the error (e.g. which
+    // account research to approve for ACCOUNT_RESEARCH_PENDING).
+    return res.status(err.statusCode).json({ error: {
+      message: err.message, code: err.code, ...(err.details ? { details: err.details } : {}),
+    } });
   }
   console.error(label, err);
   return res.status(500).json({ error: { message: fallback } });
@@ -1695,6 +1699,39 @@ router.get('/research-review', async (req, res) => {
     res.json(out);
   } catch (err) {
     sendResearchError(res, err, 'Failed to load research review', 'GET /prospects/research-review error:');
+  }
+});
+
+// ── POST /research-review/bulk-approve — approve the selected research ─────
+// Body: { prospectIds: number[], alsoApproveAccounts?: boolean (default true) }.
+// Only prospects waiting for review; others are skipped with a reason. With
+// alsoApproveAccounts, a company's waiting research from Claude is approved
+// along with its first selected prospect; off → those prospects are skipped
+// (reason account_research_pending).
+router.post('/research-review/bulk-approve', async (req, res) => {
+  try {
+    const out = await ResearchPipeline.approveProspectResearchBulk({
+      orgId: req.orgId, userId: req.user.userId,
+      prospectIds: req.body?.prospectIds,
+      alsoApproveAccounts: req.body?.alsoApproveAccounts !== false,
+    });
+    res.json(out);
+  } catch (err) {
+    sendResearchError(res, err, 'Failed to approve research', 'POST /prospects/research-review/bulk-approve error:');
+  }
+});
+
+// ── POST /research-review/bulk-reject — reject the selected research ───────
+// Body: { prospectIds: number[], reason: string } — one reason for all.
+router.post('/research-review/bulk-reject', async (req, res) => {
+  try {
+    const out = await ResearchPipeline.rejectProspectResearchBulk({
+      orgId: req.orgId, userId: req.user.userId,
+      prospectIds: req.body?.prospectIds, reason: req.body?.reason,
+    });
+    res.json(out);
+  } catch (err) {
+    sendResearchError(res, err, 'Failed to reject research', 'POST /prospects/research-review/bulk-reject error:');
   }
 });
 
@@ -4257,173 +4294,28 @@ router.post('/:id/generate-actions', async (req, res) => {
 // the skill's hookPreferences picker can consume.
 // ─────────────────────────────────────────────────────────────────────────────
 
-const VALID_SIGNAL_CATEGORIES = [
-  'prospect_post', 'prospect_comment', 'account_post',
-  'account_event', 'tech_stack', 'role_curiosity',
-  // Used when the researcher's own note IS the hook — the skill anchors
-  // on the researcher's observation rather than something it found in the
-  // LinkedIn activity feed or account enrichment.
-  'researcher_override',
-];
-
+// The logic lives in ResearchPipeline.approveProspectResearch (2026_148) so
+// single and bulk approval share it; behaviour is unchanged, plus the agent-
+// research order rule:
+//   alsoApproveAccount: boolean — when this prospect's company has research
+//     from Claude waiting for review (and none approved yet), approve that
+//     too. Without it the call is refused with 409 ACCOUNT_RESEARCH_PENDING
+//     and details.accountResearchId, so the card can offer "approve both".
+// Response adds accountResearchApproved (id|null) and warning (set when the
+// company's research was rejected; the prospect is still approved).
 router.post('/:id/approve-research', async (req, res) => {
   try {
-    const { signalSummary, signalCategory, signalSourceUrl, signalOverride } = req.body || {};
-
-    // signalSummary is now optional. If provided, validate it; if blank,
-    // we advance the prospect without recording a curated signal.
-    const trimmedSummary = (typeof signalSummary === 'string' && signalSummary.trim())
-      ? signalSummary.trim().substring(0, 4000)
-      : null;
-
-    // signalCategory is only meaningful when there's a summary.
-    let resolvedCategory = null;
-    if (trimmedSummary) {
-      if (signalCategory && !VALID_SIGNAL_CATEGORIES.includes(signalCategory)) {
-        return res.status(400).json({ error: {
-          message: `signalCategory must be one of: ${VALID_SIGNAL_CATEGORIES.join(', ')}`,
-        } });
-      }
-      // Default: when override is on the category IS researcher_override.
-      // When override is off and no category was picked, default to
-      // researcher_override too — the note isn't a real LinkedIn post or
-      // account event the skill can validate, so attributing it to one of
-      // the other categories would mislead the model into Pattern 1/2
-      // expectations (verbatim quote, dated source, etc).
-      resolvedCategory = signalCategory || 'researcher_override';
-    }
-
-    // signalOverride only meaningful when there's a summary to override with.
-    const isOverride = !!(trimmedSummary && signalOverride === true);
-
-    // Soft sanity check on URL; we don't strictly validate it being well-formed.
-    const sourceUrl = (typeof signalSourceUrl === 'string' && signalSourceUrl.trim())
-      ? signalSourceUrl.trim().substring(0, 1000)
-      : null;
-
-    // Load prospect — enforce org scope.
-    const pRes = await db.query(
-      `SELECT id, stage, research_meta, research_status FROM prospects
-        WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL`,
-      [req.params.id, req.orgId]
-    );
-    if (pRes.rows.length === 0) {
-      return res.status(404).json({ error: { message: 'Prospect not found' } });
-    }
-    const p = pRes.rows[0];
-
-    // Stage gating: only target or research are valid starting points.
-    if (!['target', 'research'].includes(p.stage)) {
-      return res.status(409).json({ error: {
-        message: `Cannot approve research from stage '${p.stage}'. Use the prospect edit screen instead.`,
-      } });
-    }
-
-    // Merge structured signal fields into research_meta (preserve any keys
-    // already there — e.g. researchBullets from the AI research action).
-    // When summary is blank, we explicitly null out signal_* fields so a
-    // researcher who previously typed something can also clear it.
-    const existingMeta = (p.research_meta && typeof p.research_meta === 'object') ? p.research_meta : {};
-    const newMeta = {
-      ...existingMeta,
-      signal_summary:    trimmedSummary,
-      signal_category:   resolvedCategory,
-      signal_source_url: sourceUrl,
-      // Explicit override flag — read by SkillContextService to decide
-      // whether to prepend 'researcher_override' to preferred_categories.
-      signal_override:   isOverride,
-      approved_by:       req.user.userId,
-      approved_at:       new Date().toISOString(),
-    };
-
-    const stageAdvanced = p.stage === 'target';
-    const nextStage = 'research';
-
-    // Single UPDATE — research_notes mirrors summary for back-compat with the
-    // inline personalisation prompt, which reads research_notes free-text.
-    // When summary is null (blank), research_notes is also set to null so
-    // the legacy prompt path doesn't pick up stale text.
-    //
-    // Explicit ::type casts on every parameter — pg-node doesn't send type
-    // hints when a parameter is null, and when $1 is null Postgres has to
-    // deduce types for the remaining params from context alone. Because
-    // $3 (nextStage) is used in BOTH `stage = $3` (SET clause) and
-    // `stage != $3` (CASE expression), the parser can deduce inconsistent
-    // types ("text" in one path, "character varying" in the other) and
-    // raise SQLSTATE 42P08. Casts make every parameter's type unambiguous.
-    // Step 1.1b: when the reviewer adds no note of their own, keep the
-    // approved AI research as research_notes (the legacy prompt path reads
-    // it). Before background research existed a blank approval nulled it;
-    // that would now throw away the research the person just approved. The
-    // structured copy stays in research_meta.ai_research either way.
-    const aiNotes = existingMeta.ai_research?.notes_text || null;
-    const notesToSave = trimmedSummary || aiNotes;
-
-    // Step 1.1b: record the sign-off in the research review fields. Any
-    // pipeline status becomes 'reviewed' (so a queued run for this prospect
-    // is cancelled — a person has already approved it); prospects that were
-    // never flagged keep research_status NULL.
-    await db.query(
-      `UPDATE prospects
-          SET research_notes    = $1::text,
-              research_meta     = $2::jsonb,
-              stage             = $3::varchar,
-              stage_changed_at  = CASE WHEN stage != $3::varchar THEN CURRENT_TIMESTAMP ELSE stage_changed_at END,
-              research_status   = CASE WHEN research_status IS NULL THEN NULL ELSE 'reviewed' END,
-              research_next_attempt_at = NULL,
-              research_review_outcome  = 'approved',
-              research_review_reason   = NULL,
-              research_reviewed_by     = $6::int,
-              research_reviewed_at     = LOCALTIMESTAMP,
-              updated_at        = CURRENT_TIMESTAMP
-        WHERE id = $4::int AND org_id = $5::int`,
-      [notesToSave, JSON.stringify(newMeta), nextStage, req.params.id, req.orgId, req.user.userId]
-    );
-
-    // Activity row — researcher audit trail. Non-fatal. The description
-    // distinguishes the three cases (advance with signal / advance without
-    // signal / update in place) so the audit log is honest about what
-    // happened, including whether the override flag was set.
-    const activityDescription = (() => {
-      if (!stageAdvanced) return 'Researcher updated signal on already-researched prospect';
-      if (!trimmedSummary) return 'Researcher approved — moved to research stage (no curated signal)';
-      if (isOverride)      return 'Researcher approved — moved to research stage (override hook)';
-      return                       'Researcher approved — moved to research stage';
-    })();
-
-    try {
-      await db.query(
-        `INSERT INTO prospecting_activities
-                     (org_id, prospect_id, user_id, activity_type, description, metadata)
-              VALUES ($1, $2, $3, 'research_approved', $4, $5::jsonb)`,
-        [
-          req.orgId, req.params.id, req.user.userId,
-          activityDescription,
-          JSON.stringify({
-            signal_category:   resolvedCategory,
-            signal_source_url: sourceUrl,
-            signal_override:   isOverride,
-            had_signal:        !!trimmedSummary,
-            stageAdvanced,
-            // For agent research-approval rates (step 1.5).
-            had_ai_research:   !!existingMeta.ai_research,
-            research_status_before: p.research_status || null,
-          }),
-        ]
-      );
-    } catch (actErr) {
-      console.warn('approve-research: activity log failed:', actErr.message);
-    }
-
-    res.json({
-      prospectId:    parseInt(req.params.id, 10),
-      stageAdvanced,
-      stage:         nextStage,
-      research_meta: newMeta,
+    const { signalSummary, signalCategory, signalSourceUrl, signalOverride, alsoApproveAccount } = req.body || {};
+    const out = await ResearchPipeline.approveProspectResearch({
+      orgId: req.orgId,
+      userId: req.user.userId,
+      prospectId: parseInt(req.params.id, 10),
+      signalSummary, signalCategory, signalSourceUrl, signalOverride,
+      alsoApproveAccount: alsoApproveAccount === true,
     });
+    res.json(out);
   } catch (err) {
-    console.error('approve-research error:', err);
-    res.status(500).json({ error: { message: 'Failed to approve research: ' + err.message } });
+    sendResearchError(res, err, 'Failed to approve research', 'approve-research error:');
   }
 });
 

@@ -53,14 +53,25 @@
  *   hold runs out, research runs without LinkedIn data, as before.
  *
  * SIGN-OFF
- *   Approve = the existing POST /:id/approve-research (target → research),
- *   which now also records research_review_outcome='approved'.
+ *   Approve = approveProspectResearch() behind POST /:id/approve-research
+ *   (target → research; records research_review_outcome='approved'). The
+ *   logic moved here from the route unchanged so bulk approval shares it.
  *   Reject  = rejectResearch(): reason required; stage unchanged; stored in
  *   the research_review_* fields only — never disqualified_reason_code or
  *   revisit_disposition (see migration header for why).
+ *   Bulk approve / reject: approveProspectResearchBulk / rejectProspectResearchBulk.
+ *
+ * AGENT RESEARCH (2026_148) — Claude's research, reviewed here too:
+ *   Prospect research saved by Claude uses the columns above
+ *   (research_flag_source='agent') and goes through the same sign-off.
+ *   Account research (account_research) has its own approve/reject, single
+ *   and bulk; approving publishes its held signals and copies the brief to
+ *   accounts.research_notes. See the AGENT RESEARCH REVIEW section below for
+ *   the order rule between the two.
  */
 
 const db = require('../../config/database');
+const SignalService = require('../SignalService');
 const ProspectClassifier = require('../ProspectClassifier');
 const FitGate = require('../FitGate');
 const {
@@ -496,7 +507,8 @@ async function listForReview({ orgId, userId, scope = 'mine', campaignId = null,
   const rows = (await db.query(
     `SELECT p.id, p.first_name, p.last_name, p.email, p.linkedin_url, p.title,
             p.company_name, p.company_industry, p.stage, p.stage_changed_at,
-            p.campaign_id, p.owner_id, p.created_at, p.created_via,
+            p.campaign_id, p.owner_id, p.created_at, p.created_via, p.account_id,
+            p.approach_role, p.linkedin_status, p.linkedin_search_url, p.agent_drafts,
             p.research_notes, p.research_meta, p.research_status, p.research_flag_source,
             p.research_flagged_at, p.research_completed_at, p.research_fit,
             c.name AS campaign_name,
@@ -514,6 +526,9 @@ async function listForReview({ orgId, userId, scope = 'mine', campaignId = null,
       LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
     listParams
   )).rows;
+  // 2026_148: account research state (order rule), the prospect's own
+  // sources and Claude's drafts, for the review card.
+  const extras = await agentReviewExtras(orgId, rows);
 
   return {
     scope: scope === 'all' ? 'all' : 'mine',
@@ -547,6 +562,12 @@ async function listForReview({ orgId, userId, scope = 'mine', campaignId = null,
       accountResearch: r.account_research,
       linkedinCapturedAt:         r.linkedin_captured_at,
       linkedinActivityCapturedAt: r.linkedin_activity_captured_at,
+      accountId:         r.account_id,
+      approachRole:      r.approach_role,
+      linkedinStatus:    r.linkedin_status,
+      linkedinSearchUrl: r.linkedin_search_url,
+      agentDrafts:       r.agent_drafts,
+      ...extras.get(r.id),
     })),
   };
 }
@@ -945,6 +966,599 @@ async function wakeOnCapture({ orgId, linkedinUrl }) {
   }
 }
 
+// ═════════════════════════════════════════════════════════════════════════
+// AGENT RESEARCH REVIEW (2026_148)
+//
+// Claude saves account research (account_research + held signals) and
+// prospect research (the 2026_147 columns, research_flag_source='agent').
+// A person approves both here. Same permission rule as today's prospect
+// approve: any org member with the Prospecting module.
+//
+// ORDER RULE (agreed): account research is normally approved before its
+// prospects. When a prospect's account has Claude research WAITING and no
+// approved research in force, approving the prospect needs the account
+// approved too — the card offers "approve both" (alsoApproveAccount), and
+// bulk approve has the same switch (default on). An account whose research
+// was REJECTED doesn't block its prospects: they're approved with a warning.
+// An account with an approved run in force doesn't block either, even if a
+// newer run is waiting (the approved one stays in force until replaced).
+//
+// APPROVING ACCOUNT RESEARCH, in one transaction:
+//   - the previously approved run → superseded
+//   - held signals → entity_signals via SignalService (source
+//     'agent_research', source_id set); SignalService's reconciliation still
+//     applies, so a rep's own value is never overwritten (held row records
+//     'skipped' + the reason)
+//   - the brief → accounts.research_notes (+ research_meta.ai_research), so
+//     every screen that shows account research shows the approved brief
+// then, best-effort, the campaign signal re-evaluation the importer runs.
+// ═════════════════════════════════════════════════════════════════════════
+
+const MAX_REVIEW_BATCH = 200;
+
+// Signal categories the approve route accepts (unchanged from the route).
+const VALID_SIGNAL_CATEGORIES = [
+  'prospect_post', 'prospect_comment', 'account_post',
+  'account_event', 'tech_stack', 'role_curiosity',
+  'researcher_override',
+];
+
+/** What account research exists for an account, for the order rule. */
+async function accountResearchGate(orgId, accountId, exec = db) {
+  if (!accountId) return { pending: null, approved: null, rejected: null };
+  const rows = (await exec.query(
+    `SELECT id, status, review_reason, created_at FROM account_research
+      WHERE org_id = $1 AND account_id = $2 AND status IN ('ready_for_review','approved','rejected')
+      ORDER BY created_at DESC, id DESC`,
+    [orgId, accountId]
+  )).rows;
+  const pending  = rows.find(r => r.status === 'ready_for_review') || null;
+  const approved = rows.find(r => r.status === 'approved') || null;
+  // Only the newest run counts as "rejected" — an older rejection that a
+  // later run replaced says nothing about the account now.
+  const rejected = rows[0] && rows[0].status === 'rejected' ? rows[0] : null;
+  return {
+    pending:  pending  ? { id: pending.id } : null,
+    approved: approved ? { id: approved.id } : null,
+    rejected: rejected ? { id: rejected.id, reason: rejected.review_reason } : null,
+  };
+}
+
+/**
+ * Approve a prospect's research — the logic of POST /:id/approve-research,
+ * moved here unchanged so single and bulk approval share it, plus the order
+ * rule above. Throws svcError (400/404/409) like the other review functions.
+ */
+async function approveProspectResearch({
+  orgId, userId, prospectId,
+  signalSummary, signalCategory, signalSourceUrl, signalOverride,
+  alsoApproveAccount = false,
+}) {
+  // signalSummary is optional. If provided, validate it; if blank, the
+  // prospect advances without a curated signal.
+  const trimmedSummary = (typeof signalSummary === 'string' && signalSummary.trim())
+    ? signalSummary.trim().substring(0, 4000)
+    : null;
+
+  let resolvedCategory = null;
+  if (trimmedSummary) {
+    if (signalCategory && !VALID_SIGNAL_CATEGORIES.includes(signalCategory)) {
+      throw svcError(400, 'INVALID_INPUT', `signalCategory must be one of: ${VALID_SIGNAL_CATEGORIES.join(', ')}`);
+    }
+    // When no category was picked the note is the researcher's own
+    // observation, not a post or event the skill can validate.
+    resolvedCategory = signalCategory || 'researcher_override';
+  }
+  const isOverride = !!(trimmedSummary && signalOverride === true);
+  const sourceUrl = (typeof signalSourceUrl === 'string' && signalSourceUrl.trim())
+    ? signalSourceUrl.trim().substring(0, 1000)
+    : null;
+
+  const pRes = await db.query(
+    `SELECT id, stage, research_meta, research_status, account_id FROM prospects
+      WHERE id = $1 AND org_id = $2 AND deleted_at IS NULL`,
+    [prospectId, orgId]
+  );
+  if (pRes.rows.length === 0) throw svcError(404, 'NOT_FOUND', 'Prospect not found');
+  const p = pRes.rows[0];
+  if (!PRE_OUTREACH_STAGES.includes(p.stage)) {
+    throw svcError(409, 'WRONG_STAGE', `Cannot approve research from stage '${p.stage}'. Use the prospect edit screen instead.`);
+  }
+
+  // Order rule.
+  const gate = await accountResearchGate(orgId, p.account_id);
+  let accountResearchApproved = null;
+  let warning = null;
+  if (gate.pending && !gate.approved) {
+    if (!alsoApproveAccount) {
+      const e = svcError(409, 'ACCOUNT_RESEARCH_PENDING',
+        "This company's research is waiting for review. Approve it first, or approve both together.");
+      e.details = { accountResearchId: gate.pending.id, accountId: p.account_id };
+      throw e;
+    }
+    await approveAccountResearch({ orgId, userId, researchId: gate.pending.id });
+    accountResearchApproved = gate.pending.id;
+  } else if (gate.rejected && !gate.approved) {
+    warning = "This company's research was rejected; the prospect's research was approved anyway.";
+  }
+
+  // Merge into research_meta (keep ai_research etc.). A blank summary
+  // clears the signal_* fields so an earlier note can be removed.
+  const existingMeta = (p.research_meta && typeof p.research_meta === 'object') ? p.research_meta : {};
+  const newMeta = {
+    ...existingMeta,
+    signal_summary:    trimmedSummary,
+    signal_category:   resolvedCategory,
+    signal_source_url: sourceUrl,
+    signal_override:   isOverride,
+    approved_by:       userId,
+    approved_at:       new Date().toISOString(),
+  };
+  const stageAdvanced = p.stage === 'target';
+  const nextStage = 'research';
+  // Keep the approved research text when the reviewer adds no note of their
+  // own (the legacy prompt path reads research_notes).
+  const aiNotes = existingMeta.ai_research?.notes_text || null;
+  const notesToSave = trimmedSummary || aiNotes;
+
+  // Explicit casts on every parameter: with a null $1 Postgres can deduce
+  // inconsistent types for $3 (SQLSTATE 42P08). Any pipeline status becomes
+  // 'reviewed'; never-flagged prospects keep research_status NULL.
+  await db.query(
+    `UPDATE prospects
+        SET research_notes    = $1::text,
+            research_meta     = $2::jsonb,
+            stage             = $3::varchar,
+            stage_changed_at  = CASE WHEN stage != $3::varchar THEN CURRENT_TIMESTAMP ELSE stage_changed_at END,
+            research_status   = CASE WHEN research_status IS NULL THEN NULL ELSE 'reviewed' END,
+            research_next_attempt_at = NULL,
+            research_review_outcome  = 'approved',
+            research_review_reason   = NULL,
+            research_reviewed_by     = $6::int,
+            research_reviewed_at     = LOCALTIMESTAMP,
+            updated_at        = CURRENT_TIMESTAMP
+      WHERE id = $4::int AND org_id = $5::int`,
+    [notesToSave, JSON.stringify(newMeta), nextStage, prospectId, orgId, userId]
+  );
+
+  const activityDescription = (() => {
+    if (!stageAdvanced) return 'Researcher updated signal on already-researched prospect';
+    if (!trimmedSummary) return 'Researcher approved — moved to research stage (no curated signal)';
+    if (isOverride)      return 'Researcher approved — moved to research stage (override hook)';
+    return                       'Researcher approved — moved to research stage';
+  })();
+  await logActivities(orgId, [prospectId], userId, 'research_approved', activityDescription, {
+    signal_category:   resolvedCategory,
+    signal_source_url: sourceUrl,
+    signal_override:   isOverride,
+    had_signal:        !!trimmedSummary,
+    stageAdvanced,
+    had_ai_research:   !!existingMeta.ai_research,
+    research_status_before: p.research_status || null,
+    account_research_approved: accountResearchApproved,
+  });
+
+  return {
+    prospectId,
+    stageAdvanced,
+    stage: nextStage,
+    research_meta: newMeta,
+    accountResearchApproved,
+    warning,
+  };
+}
+
+/**
+ * Bulk approve from the Research Queue. Only prospects whose research is
+ * waiting for review; everything else is skipped with a reason.
+ * alsoApproveAccounts (default on): approve a waiting account research along
+ * with its first prospect; off → those prospects are skipped.
+ */
+async function approveProspectResearchBulk({ orgId, userId, prospectIds, alsoApproveAccounts = true }) {
+  const ids = toIdList(prospectIds);
+  if (!ids.length) throw svcError(400, 'INVALID_INPUT', 'Choose at least one prospect.');
+  if (ids.length > MAX_REVIEW_BATCH) throw svcError(400, 'INVALID_INPUT', `At most ${MAX_REVIEW_BATCH} at a time.`);
+  const rows = (await db.query(
+    `SELECT id, research_status FROM prospects WHERE org_id = $1 AND id = ANY($2::int[]) AND deleted_at IS NULL`,
+    [orgId, ids]
+  )).rows;
+  const byId = new Map(rows.map(r => [r.id, r]));
+
+  const approved = [];
+  const accountsApproved = new Set();
+  const warnings = [];
+  const skipped = [];
+  for (const id of ids) {
+    const r = byId.get(id);
+    if (!r) { skipped.push({ id, reason: 'not_found' }); continue; }
+    if (r.research_status !== 'ready_for_review') { skipped.push({ id, reason: 'not_awaiting_review' }); continue; }
+    try {
+      const out = await approveProspectResearch({ orgId, userId, prospectId: id, alsoApproveAccount: alsoApproveAccounts });
+      approved.push(id);
+      if (out.accountResearchApproved) accountsApproved.add(out.accountResearchApproved);
+      if (out.warning) warnings.push({ id, warning: out.warning });
+    } catch (err) {
+      if (!err.statusCode || err.statusCode >= 500) throw err;
+      skipped.push({ id, reason: String(err.code || 'error').toLowerCase(), message: err.message });
+    }
+  }
+  return { approved, accountsApproved: [...accountsApproved], warnings, skipped };
+}
+
+/** Bulk reject: one reason for all. Skips (with a reason) what isn't waiting. */
+async function rejectProspectResearchBulk({ orgId, userId, prospectIds, reason }) {
+  const why = typeof reason === 'string' ? reason.trim() : '';
+  if (!why) throw svcError(400, 'REASON_REQUIRED', 'Say briefly what was wrong with the research.');
+  const ids = toIdList(prospectIds);
+  if (!ids.length) throw svcError(400, 'INVALID_INPUT', 'Choose at least one prospect.');
+  if (ids.length > MAX_REVIEW_BATCH) throw svcError(400, 'INVALID_INPUT', `At most ${MAX_REVIEW_BATCH} at a time.`);
+  const rejected = [];
+  const skipped = [];
+  for (const id of ids) {
+    try {
+      await rejectResearch({ orgId, prospectId: id, userId, reason: why });
+      rejected.push(id);
+    } catch (err) {
+      if (!err.statusCode || err.statusCode >= 500) throw err;
+      skipped.push({ id, reason: String(err.code || 'error').toLowerCase() });
+    }
+  }
+  return { rejected, skipped };
+}
+
+// ── Account research ──────────────────────────────────────────────────────
+
+async function approveAccountResearch({ orgId, userId, researchId }) {
+  const head = (await db.query(
+    `SELECT account_id FROM account_research WHERE id = $1 AND org_id = $2`, [researchId, orgId]
+  )).rows[0];
+  if (!head) throw svcError(404, 'NOT_FOUND', 'Account research not found');
+
+  const client = await db.pool.connect();
+  let out;
+  try {
+    await client.query('BEGIN');
+    // Account first, then the run: the same lock order as saving research,
+    // so a save and an approve on one account can't deadlock.
+    await client.query(`SELECT id FROM accounts WHERE id = $1 AND org_id = $2 FOR UPDATE`, [head.account_id, orgId]);
+    const run = (await client.query(
+      `SELECT * FROM account_research WHERE id = $1 AND org_id = $2 FOR UPDATE`, [researchId, orgId]
+    )).rows[0];
+    if (!run) throw svcError(404, 'NOT_FOUND', 'Account research not found');
+    if (run.status !== 'ready_for_review') {
+      throw svcError(409, 'NOT_AWAITING_REVIEW', 'This account research is not waiting for review.');
+    }
+
+    const prev = (await client.query(
+      `UPDATE account_research
+          SET status = 'superseded', superseded_at = now(), superseded_by_id = $1
+        WHERE org_id = $2 AND account_id = $3 AND status = 'approved'
+        RETURNING id`,
+      [run.id, orgId, run.account_id]
+    )).rows[0] || null;
+    await client.query(
+      `UPDATE account_research
+          SET status = 'approved', reviewed_by = $2, reviewed_at = now(), review_reason = NULL
+        WHERE id = $1`,
+      [run.id, userId]
+    );
+
+    // Publish the held signals.
+    const held = (await client.query(
+      `SELECT * FROM account_research_signals
+        WHERE account_research_id = $1 AND publish_outcome = 'pending' ORDER BY id`,
+      [run.id]
+    )).rows;
+    let published = 0;
+    const notPublished = [];
+    for (const s of held) {
+      const res = await SignalService.writeSignal({
+        orgId, entityType: 'account', entityId: run.account_id,
+        key: s.key, value: s.value, source: 'agent_research',
+        observedAt: s.observed_at, confidence: s.confidence, sourceId: s.source_id, client,
+      });
+      if (res.written) {
+        published++;
+        await client.query(
+          `UPDATE account_research_signals
+              SET publish_outcome = 'published', entity_signal_id = $2, published_at = now()
+            WHERE id = $1`,
+          [s.id, res.id]
+        );
+      } else {
+        notPublished.push({ key: s.key, reason: res.reason });
+        await client.query(
+          `UPDATE account_research_signals SET publish_outcome = 'skipped', publish_reason = $2 WHERE id = $1`,
+          [s.id, res.reason]
+        );
+      }
+    }
+
+    // The approved brief becomes the account's research text — merged under
+    // ai_research like the server pipeline's account cache, never replacing
+    // research_meta (which also holds enrichment data).
+    const meta = {
+      provider: 'claude_mcp',
+      model: null,
+      account_research_id: run.id,
+      generated_by_user_id: run.created_by,
+      generated_at: run.created_at,
+      mcp_client: run.mcp_client,
+      approved_by: userId,
+      approved_at: new Date().toISOString(),
+    };
+    await client.query(
+      `UPDATE accounts
+          SET research_notes      = $1,
+              research_updated_at = CURRENT_TIMESTAMP,
+              research_meta       = COALESCE(research_meta, '{}'::jsonb) || jsonb_build_object('ai_research', $2::jsonb),
+              updated_at          = CURRENT_TIMESTAMP
+        WHERE id = $3 AND org_id = $4`,
+      [run.brief, JSON.stringify(meta), run.account_id, orgId]
+    );
+
+    await client.query('COMMIT');
+    out = {
+      researchId: run.id,
+      accountId: run.account_id,
+      status: 'approved',
+      supersededResearchId: prev ? prev.id : null,
+      signalsPublished: published,
+      signalsNotPublished: notPublished,
+    };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  // Same as the importer after signals land: re-evaluate campaigns for this
+  // account. Best-effort; never undoes the approval.
+  if (out.signalsPublished > 0) {
+    try {
+      // Required here, not at the top: SignalActionSurfacer pulls in the
+      // campaign engine, which this module doesn't otherwise need.
+      const SignalActionSurfacer = require('../SignalActionSurfacer');
+      await SignalActionSurfacer.reevalOnCapture({ orgId, entityType: 'account', entityId: out.accountId });
+    } catch (err) {
+      console.warn(`[research] signal re-eval after account approval failed (account ${out.accountId}):`, err.message);
+    }
+  }
+  return out;
+}
+
+async function rejectAccountResearch({ orgId, userId, researchId, reason }) {
+  const why = typeof reason === 'string' ? reason.trim().slice(0, 1000) : '';
+  if (!why) throw svcError(400, 'REASON_REQUIRED', 'Say briefly what was wrong with the research.');
+  const client = await db.pool.connect();
+  try {
+    await client.query('BEGIN');
+    const r = await client.query(
+      `UPDATE account_research
+          SET status = 'rejected', review_reason = $3, reviewed_by = $4, reviewed_at = now()
+        WHERE id = $1 AND org_id = $2 AND status = 'ready_for_review'
+        RETURNING id, account_id`,
+      [researchId, orgId, why, userId]
+    );
+    if (!r.rows.length) {
+      const exists = await client.query(`SELECT 1 FROM account_research WHERE id = $1 AND org_id = $2`, [researchId, orgId]);
+      if (!exists.rows.length) throw svcError(404, 'NOT_FOUND', 'Account research not found');
+      throw svcError(409, 'NOT_AWAITING_REVIEW', 'This account research is not waiting for review.');
+    }
+    // Kept, not deleted: the run and what Claude found stay on record.
+    await client.query(
+      `UPDATE account_research_signals SET publish_outcome = 'discarded'
+        WHERE account_research_id = $1 AND publish_outcome = 'pending'`,
+      [researchId]
+    );
+    await client.query('COMMIT');
+    return { researchId, accountId: r.rows[0].account_id, status: 'rejected', reason: why };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+async function approveAccountResearchBulk({ orgId, userId, researchIds }) {
+  const ids = toIdList(researchIds);
+  if (!ids.length) throw svcError(400, 'INVALID_INPUT', 'Choose at least one account.');
+  if (ids.length > MAX_REVIEW_BATCH) throw svcError(400, 'INVALID_INPUT', `At most ${MAX_REVIEW_BATCH} at a time.`);
+  const approved = [];
+  const skipped = [];
+  for (const id of ids) {
+    try {
+      const out = await approveAccountResearch({ orgId, userId, researchId: id });
+      approved.push({ researchId: id, accountId: out.accountId, signalsPublished: out.signalsPublished });
+    } catch (err) {
+      if (!err.statusCode || err.statusCode >= 500) throw err;
+      skipped.push({ researchId: id, reason: String(err.code || 'error').toLowerCase() });
+    }
+  }
+  return { approved, skipped };
+}
+
+async function rejectAccountResearchBulk({ orgId, userId, researchIds, reason }) {
+  const why = typeof reason === 'string' ? reason.trim() : '';
+  if (!why) throw svcError(400, 'REASON_REQUIRED', 'Say briefly what was wrong with the research.');
+  const ids = toIdList(researchIds);
+  if (!ids.length) throw svcError(400, 'INVALID_INPUT', 'Choose at least one account.');
+  if (ids.length > MAX_REVIEW_BATCH) throw svcError(400, 'INVALID_INPUT', `At most ${MAX_REVIEW_BATCH} at a time.`);
+  const rejected = [];
+  const skipped = [];
+  for (const id of ids) {
+    try {
+      await rejectAccountResearch({ orgId, userId, researchId: id, reason: why });
+      rejected.push(id);
+    } catch (err) {
+      if (!err.statusCode || err.statusCode >= 500) throw err;
+      skipped.push({ researchId: id, reason: String(err.code || 'error').toLowerCase() });
+    }
+  }
+  return { rejected, skipped };
+}
+
+// Sources + held signals for a set of runs, grouped by run id.
+async function runDetails(orgId, runIds) {
+  const bySrc = new Map();
+  const bySig = new Map();
+  if (!runIds.length) return { bySrc, bySig };
+  const [src, sig] = await Promise.all([
+    db.query(
+      `SELECT id, account_research_id, url, title, publisher, published_at, excerpt, source_type
+         FROM research_sources WHERE org_id = $1 AND account_research_id = ANY($2::int[]) ORDER BY id`,
+      [orgId, runIds]
+    ),
+    db.query(
+      `SELECT id, account_research_id, key, label, value, observed_at, confidence, source_id,
+              publish_outcome, publish_reason
+         FROM account_research_signals WHERE org_id = $1 AND account_research_id = ANY($2::int[]) ORDER BY id`,
+      [orgId, runIds]
+    ),
+  ]);
+  for (const r of src.rows) {
+    if (!bySrc.has(r.account_research_id)) bySrc.set(r.account_research_id, []);
+    bySrc.get(r.account_research_id).push({
+      id: r.id, url: r.url, title: r.title, publisher: r.publisher,
+      publishedAt: r.published_at, excerpt: r.excerpt, sourceType: r.source_type,
+    });
+  }
+  for (const r of sig.rows) {
+    if (!bySig.has(r.account_research_id)) bySig.set(r.account_research_id, []);
+    bySig.get(r.account_research_id).push({
+      id: r.id, key: r.key, label: r.label, value: r.value, observedAt: r.observed_at,
+      confidence: r.confidence, sourceId: r.source_id,
+      publishOutcome: r.publish_outcome, publishReason: r.publish_reason,
+    });
+  }
+  return { bySrc, bySig };
+}
+
+/**
+ * Accounts tab of the Research Queue: account research waiting on a person.
+ * scope 'mine' = research Claude saved acting as this user; 'all' = org.
+ */
+async function listAccountResearchForReview({ orgId, userId, scope = 'mine', limit = 20, offset = 0 }) {
+  const lim = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 50);
+  const off = Math.max(parseInt(offset, 10) || 0, 0);
+  const params = [orgId];
+  let where = `ar.org_id = $1 AND ar.status = 'ready_for_review'`;
+  if (scope !== 'all') { params.push(userId); where += ` AND ar.created_by = $${params.length}`; }
+
+  const total = (await db.query(`SELECT COUNT(*)::int AS n FROM account_research ar WHERE ${where}`, params)).rows[0].n;
+  const listParams = [...params, lim, off];
+  const rows = (await db.query(
+    `SELECT ar.id, ar.account_id, ar.brief, ar.created_at, ar.created_by, ar.mcp_client,
+            a.name AS account_name, a.domain AS account_domain, a.owner_id AS account_owner_id,
+            cu.first_name AS created_first, cu.last_name AS created_last,
+            (SELECT id FROM account_research x
+              WHERE x.account_id = ar.account_id AND x.status = 'approved' LIMIT 1) AS approved_research_id,
+            (SELECT COUNT(*)::int FROM prospects p
+              WHERE p.account_id = ar.account_id AND p.org_id = ar.org_id AND p.deleted_at IS NULL
+                AND p.research_status = 'ready_for_review') AS prospects_waiting
+       FROM account_research ar
+       JOIN accounts a ON a.id = ar.account_id
+  LEFT JOIN users cu ON cu.id = ar.created_by
+      WHERE ${where}
+   ORDER BY ar.created_at DESC, ar.id DESC
+      LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
+    listParams
+  )).rows;
+  const { bySrc, bySig } = await runDetails(orgId, rows.map(r => r.id));
+
+  return {
+    scope: scope === 'all' ? 'all' : 'mine',
+    total,
+    limit: lim,
+    offset: off,
+    research: rows.map(r => ({
+      id: r.id,
+      accountId: r.account_id,
+      accountName: r.account_name,
+      accountDomain: r.account_domain,
+      accountOwnerId: r.account_owner_id,
+      brief: r.brief,
+      createdAt: r.created_at,
+      createdBy: `${r.created_first || ''} ${r.created_last || ''}`.trim() || null,
+      mcpClient: r.mcp_client,
+      replacesApprovedResearchId: r.approved_research_id,
+      prospectsWaiting: r.prospects_waiting,
+      sources: bySrc.get(r.id) || [],
+      signals: bySig.get(r.id) || [],
+    })),
+  };
+}
+
+/**
+ * Extra fields for prospect review cards (listForReview): the account's
+ * research state for the order rule, the prospect's own sources, and
+ * Claude's staged drafts (read-only on the card).
+ */
+async function agentReviewExtras(orgId, prospectRows) {
+  const accountIds = [...new Set(prospectRows.map(r => r.account_id).filter(Boolean))];
+  const prospectIds = prospectRows.map(r => r.id);
+  const gates = new Map();
+  const pendingRuns = new Map();
+  if (accountIds.length) {
+    const runs = (await db.query(
+      `SELECT id, account_id, status, brief, created_at, review_reason
+         FROM account_research
+        WHERE org_id = $1 AND account_id = ANY($2::int[]) AND status IN ('ready_for_review','approved','rejected')
+        ORDER BY created_at DESC, id DESC`,
+      [orgId, accountIds]
+    )).rows;
+    for (const accId of accountIds) {
+      const mine = runs.filter(r => r.account_id === accId);
+      const pending = mine.find(r => r.status === 'ready_for_review') || null;
+      const approved = mine.find(r => r.status === 'approved') || null;
+      const rejected = mine[0] && mine[0].status === 'rejected' ? mine[0] : null;
+      gates.set(accId, { pending, approved, rejected });
+      if (pending) pendingRuns.set(pending.id, pending);
+    }
+  }
+  const { bySrc, bySig } = await runDetails(orgId, [...pendingRuns.keys()]);
+  const prospectSources = new Map();
+  if (prospectIds.length) {
+    const src = (await db.query(
+      `SELECT id, prospect_id, url, title, publisher, published_at, excerpt, source_type
+         FROM research_sources
+        WHERE org_id = $1 AND prospect_id = ANY($2::int[]) AND account_research_id IS NULL
+        ORDER BY id`,
+      [orgId, prospectIds]
+    )).rows;
+    for (const s of src) {
+      if (!prospectSources.has(s.prospect_id)) prospectSources.set(s.prospect_id, []);
+      prospectSources.get(s.prospect_id).push({
+        id: s.id, url: s.url, title: s.title, publisher: s.publisher,
+        publishedAt: s.published_at, excerpt: s.excerpt, sourceType: s.source_type,
+      });
+    }
+  }
+  const out = new Map();
+  for (const r of prospectRows) {
+    const g = gates.get(r.account_id) || { pending: null, approved: null, rejected: null };
+    out.set(r.id, {
+      accountResearchReview: {
+        pending: g.pending ? {
+          id: g.pending.id,
+          brief: g.pending.brief,
+          createdAt: g.pending.created_at,
+          sources: bySrc.get(g.pending.id) || [],
+          signals: bySig.get(g.pending.id) || [],
+        } : null,
+        approvedResearchId: g.approved ? g.approved.id : null,
+        rejected: g.rejected ? { id: g.rejected.id, reason: g.rejected.review_reason } : null,
+        // What the card must do: approve both, warn, or nothing special.
+        needsAccountApproval: !!(g.pending && !g.approved),
+      },
+      prospectSources: prospectSources.get(r.id) || [],
+    });
+  }
+  return out;
+}
+
 // ── helpers ────────────────────────────────────────────────────────────────
 
 async function logActivities(orgId, prospectIds, userId, type, description, metadata) {
@@ -985,4 +1599,15 @@ module.exports = {
   skipCapture,
   wakeOnCapture,
   CAPTURE_SKIP_REASONS,
+  // 2026_148 — agent research review
+  VALID_SIGNAL_CATEGORIES,
+  accountResearchGate,
+  approveProspectResearch,
+  approveProspectResearchBulk,
+  rejectProspectResearchBulk,
+  approveAccountResearch,
+  rejectAccountResearch,
+  approveAccountResearchBulk,
+  rejectAccountResearchBulk,
+  listAccountResearchForReview,
 };
