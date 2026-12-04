@@ -63,6 +63,7 @@ const ExperimentAssigner     = require('../services/ExperimentAssigner');     //
 const CampaignAccess         = require('../services/CampaignAccess');        // isAdmin gate for A/B arm override
 const SequenceCreateService  = require('../services/SequenceCreateService'); // shared with the MCP create_sequence tool
 const SequenceAvailability   = require('../services/SequenceAvailability');  // shared draft/archived enrollment wording
+const EnrollmentGuard = require('../services/agentResearch/enrollmentGuard'); // 2026_148: Claude-researched prospects need approved research
 
 // ── Auth middleware on all routes ─────────────────────────────────────────────
 router.use(authenticateToken, orgContext);
@@ -410,10 +411,14 @@ router.post('/enroll', async (req, res) => {
     [req.orgId, prospectIds.map(n => parseInt(n, 10)).filter(Number.isInteger)]
   );
   const ownedIds = new Set(ownedRes.rows.map(r => r.id));
+  // 2026_148: Claude-researched prospects wait for approved research.
+  const blockedIds = await EnrollmentGuard.blockedIds(pool, req.orgId, [...ownedIds]);
   const allowedProspectIds = [];
   for (const prospectId of prospectIds) {
-    if (ownedIds.has(parseInt(prospectId, 10))) allowedProspectIds.push(prospectId);
-    else skipped.push({ prospectId, reason: 'prospect not found' });
+    const pid = parseInt(prospectId, 10);
+    if (!ownedIds.has(pid)) skipped.push({ prospectId, reason: 'prospect not found' });
+    else if (blockedIds.has(pid)) skipped.push({ prospectId, reason: EnrollmentGuard.REASON, message: EnrollmentGuard.MESSAGE });
+    else allowedProspectIds.push(prospectId);
   }
 
   const client = await pool.connect();

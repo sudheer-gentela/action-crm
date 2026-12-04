@@ -38,6 +38,7 @@ const CampaignSettings = require('../services/campaignSettings.service');
 // flagging, the intake fit check, the agent cap and reject-research.
 const ProspectResearchService = require('../services/research/ProspectResearchService');
 const ResearchPipeline        = require('../services/research/ResearchPipelineService');
+const EnrollmentGuard = require('../services/agentResearch/enrollmentGuard'); // 2026_148: Claude-researched prospects need approved research
 
 // Service validation errors (400/404/409) go back as-is; anything else is a 500.
 function sendResearchError(res, err, fallback, label) {
@@ -136,6 +137,10 @@ async function assignCampaignAndEnroll({ orgId, userId, prospectId, campaignId, 
         // every other enrollment path). Unknown id keeps the original text.
         const why = await SequenceAvailability.describeUnavailable(db, orgId, sequenceId, 'direct');
         enrollmentError = why ? why.message : 'Sequence not found or not active';
+      } else if (await EnrollmentGuard.isBlocked(db, orgId, prospectId)) {
+        // 2026_148: soft-fail like every other enrollment problem here — the
+        // campaign assignment above still stands.
+        enrollmentError = EnrollmentGuard.MESSAGE;
       } else {
         const firstStep = await db.query(
           `SELECT delay_days, delay_hours FROM sequence_steps WHERE sequence_id = $1 ORDER BY step_order LIMIT 1`,

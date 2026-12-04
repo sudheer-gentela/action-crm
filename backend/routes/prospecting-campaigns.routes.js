@@ -92,6 +92,7 @@ const {
 } = require('../services/CampaignCreateService');
 // Shared "can't enroll into this sequence" wording (draft / archived / missing).
 const SequenceAvailability = require('../services/SequenceAvailability');
+const EnrollmentGuard = require('../services/agentResearch/enrollmentGuard'); // 2026_148: Claude-researched prospects need approved research
 
 // Stage order used for funnel display. Kept in sync with prospects.routes.js
 // VALID_STAGES; terminal stages (disqualified/nurture) are reported separately.
@@ -2530,6 +2531,9 @@ router.post('/:id/enroll-all', async (req, res) => {
     const nextDue = new Date(Date.now()
       + (firstDelayDays * 24 + firstDelayHours) * 3600000);
 
+    // 2026_148: Claude-researched prospects wait for approved research.
+    const blockedIds = await EnrollmentGuard.blockedIds(client, req.orgId, memberIds);
+
     await client.query('BEGIN');
     const enrolled = [];
     const skipped  = [];
@@ -2537,6 +2541,10 @@ router.post('/:id/enroll-all', async (req, res) => {
     for (const prospectId of memberIds) {
       if (skipEnrolled && alreadyEnrolled.has(prospectId)) {
         skipped.push({ prospectId, reason: 'already enrolled' });
+        continue;
+      }
+      if (blockedIds.has(prospectId)) {
+        skipped.push({ prospectId, reason: EnrollmentGuard.REASON });
         continue;
       }
       try {
@@ -3643,10 +3651,15 @@ router.post('/:id/bulk-activate', async (req, res) => {
 
     // Determine candidate set.
     let candidates;
+    // 2026_148: Claude-researched prospects whose research isn't approved yet.
+    let researchHeld = [];
     if (Array.isArray(prospectIds) && prospectIds.length > 0) {
       // Explicit list — validate they're all in this campaign, research stage,
       // and not already enrolled in the default sequence.
       const ids = prospectIds.map(x => parseInt(x, 10)).filter(Number.isFinite);
+      // 2026_148: research stage alone isn't proof of approval (a stage can be
+      // set by hand), so Claude-researched prospects are checked explicitly.
+      researchHeld = [...(await EnrollmentGuard.blockedIds(pool, req.orgId, ids))];
       const r = await pool.query(
         `SELECT p.id
            FROM prospects p
@@ -3654,6 +3667,7 @@ router.post('/:id/bulk-activate', async (req, res) => {
             AND p.campaign_id = $2
             AND p.stage       = 'research'
             AND p.deleted_at IS NULL
+            AND NOT ${EnrollmentGuard.blockedSql('p')}
             AND p.id = ANY($3::int[])
             AND NOT EXISTS (
               SELECT 1 FROM sequence_enrollments se
@@ -3681,6 +3695,7 @@ router.post('/:id/bulk-activate', async (req, res) => {
             AND p.campaign_id = $2
             AND p.stage       = 'research'
             AND p.deleted_at IS NULL
+            AND NOT ${EnrollmentGuard.blockedSql('p')}
             AND NOT EXISTS (
               SELECT 1 FROM sequence_enrollments se
                WHERE se.prospect_id = p.id
@@ -3692,6 +3707,14 @@ router.post('/:id/bulk-activate', async (req, res) => {
         [req.orgId, req.params.id, campaign.default_sequence_id, n]
       );
       candidates = r.rows.map(row => row.id);
+      // Report how many were held back so the rep knows why they're missing.
+      const held = await pool.query(
+        `SELECT p.id FROM prospects p
+          WHERE p.org_id = $1 AND p.campaign_id = $2 AND p.stage = 'research'
+            AND p.deleted_at IS NULL AND ${EnrollmentGuard.blockedSql('p')}`,
+        [req.orgId, req.params.id]
+      );
+      researchHeld = held.rows.map(row => row.id);
     }
 
     // Secondary clamp: only the operational safety ceiling. Per-channel
@@ -3706,9 +3729,12 @@ router.post('/:id/bulk-activate', async (req, res) => {
       return res.json({
         activated: 0,
         enrollments: [],
-        skipped: [],
+        skipped: researchHeld.map(id => ({ prospectId: id, reason: EnrollmentGuard.REASON })),
+        researchNotApproved: researchHeld.length,
         cap: { ...limits, used: 0 },
-        message: 'No eligible prospects (must be in research stage and not already enrolled).',
+        message: researchHeld.length
+          ? `No eligible prospects. ${researchHeld.length} waiting for their research to be approved.`
+          : 'No eligible prospects (must be in research stage and not already enrolled).',
       });
     }
 
@@ -4030,7 +4056,8 @@ router.post('/:id/bulk-activate', async (req, res) => {
     res.json({
       activated: enrollments.length,
       enrollments,
-      skipped,
+      skipped: [...skipped, ...researchHeld.map(id => ({ prospectId: id, reason: EnrollmentGuard.REASON }))],
+      researchNotApproved: researchHeld.length,   // 2026_148
       cap: { ...limits, used: enrollments.length },
       capacity: describeCapacity(firstChannel, channelCap, emailCapacity, scheduleSettings, capInfo.contention),
       warning,
@@ -4110,6 +4137,10 @@ router.post('/:id/enroll-one', async (req, res) => {
     );
     if (!pRes.rows.length) {
       return res.status(404).json({ error: { message: 'Prospect not found' } });
+    }
+    // 2026_148: Claude-researched prospects wait for approved research.
+    if (await EnrollmentGuard.isBlocked(pool, req.orgId, prospectId)) {
+      return res.status(409).json({ error: { message: EnrollmentGuard.MESSAGE, code: EnrollmentGuard.CODE } });
     }
 
     // Already enrolled in this campaign's default sequence? Stop (idempotent).
@@ -4348,17 +4379,22 @@ router.post('/:id/enroll-batch', async (req, res) => {
                AND se.status IN ('active','paused'))`,
       [req.orgId, idList, campaign.default_sequence_id]
     );
-    const candidates = candRes.rows.map(r => r.id);
+    // 2026_148: Claude-researched prospects wait for approved research —
+    // reported with their own reason, not lumped into "ineligible".
+    const blockedSet = await EnrollmentGuard.blockedIds(pool, req.orgId, candRes.rows.map(r => r.id));
+    const candidates = candRes.rows.map(r => r.id).filter(id => !blockedSet.has(id));
     const candidateSet = new Set(candidates);
     const skipped = idList
       .filter(id => !candidateSet.has(id))
-      .map(id => ({ prospectId: id, reason: 'already_enrolled_or_ineligible' }));
+      .map(id => ({ prospectId: id, reason: blockedSet.has(id) ? EnrollmentGuard.REASON : 'already_enrolled_or_ineligible' }));
 
     if (candidates.length === 0) {
       return res.json({
         enrolled: 0, skipped,
         sequenceName: campaign.sequence_name, campaignId: campaign.id,
-        message: 'No eligible prospects — all selected are already enrolled in this campaign\u2019s sequence.',
+        message: blockedSet.size
+          ? `No eligible prospects — ${blockedSet.size} waiting for their research to be approved; the rest are already enrolled in this campaign\u2019s sequence.`
+          : 'No eligible prospects — all selected are already enrolled in this campaign\u2019s sequence.',
       });
     }
 
