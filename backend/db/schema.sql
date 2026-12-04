@@ -2,7 +2,7 @@
 -- PostgreSQL database dump
 --
 
-\restrict bASRwSChNJxS1F0BA8ayg8QMskbQeSeZMdf54cuCZbMJ3symowuSfLt0lgZkiT5
+\restrict cwUnHIHyDlcJhYgq77zytULiotmlownl2dxwnFhlONQJpK6U7Bn8180bdncSQrN
 
 -- Dumped from database version 17.11 (Debian 17.11-1.pgdg13+2)
 -- Dumped by pg_dump version 18.1
@@ -1519,6 +1519,20 @@ ALTER SEQUENCE public.agent_proposals_id_seq OWNED BY public.agent_proposals.id;
 
 
 --
+-- Name: ai_budget_alerts; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.ai_budget_alerts (
+    org_id integer NOT NULL,
+    user_id integer NOT NULL,
+    day date NOT NULL,
+    limit_usd numeric(10,2),
+    spent_usd numeric(10,4),
+    created_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
 -- Name: org_credentials; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1563,6 +1577,40 @@ CREATE SEQUENCE public.ai_credentials_id_seq
 --
 
 ALTER SEQUENCE public.ai_credentials_id_seq OWNED BY public.org_credentials.id;
+
+
+--
+-- Name: ai_kill_switch_log; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.ai_kill_switch_log (
+    id integer NOT NULL,
+    org_id integer NOT NULL,
+    enabled boolean NOT NULL,
+    reason text,
+    changed_by integer,
+    changed_at timestamp with time zone DEFAULT now() NOT NULL
+);
+
+
+--
+-- Name: ai_kill_switch_log_id_seq; Type: SEQUENCE; Schema: public; Owner: -
+--
+
+CREATE SEQUENCE public.ai_kill_switch_log_id_seq
+    AS integer
+    START WITH 1
+    INCREMENT BY 1
+    NO MINVALUE
+    NO MAXVALUE
+    CACHE 1;
+
+
+--
+-- Name: ai_kill_switch_log_id_seq; Type: SEQUENCE OWNED BY; Schema: public; Owner: -
+--
+
+ALTER SEQUENCE public.ai_kill_switch_log_id_seq OWNED BY public.ai_kill_switch_log.id;
 
 
 --
@@ -1651,6 +1699,20 @@ CREATE SEQUENCE public.ai_token_usage_id_seq
 --
 
 ALTER SEQUENCE public.ai_token_usage_id_seq OWNED BY public.ai_token_usage.id;
+
+
+--
+-- Name: ai_user_budgets; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.ai_user_budgets (
+    org_id integer NOT NULL,
+    user_id integer NOT NULL,
+    daily_limit_usd numeric(10,2) NOT NULL,
+    updated_by integer,
+    updated_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT ai_user_budgets_daily_limit_usd_check CHECK ((daily_limit_usd >= (0)::numeric))
+);
 
 
 --
@@ -9596,6 +9658,25 @@ CREATE TABLE public.prospects (
     sales_auth_type text,
     sales_auth_token text,
     sales_captured_identity text,
+    research_status character varying(20),
+    research_flag_source character varying(20),
+    research_flagged_by integer,
+    research_flagged_at timestamp without time zone,
+    research_attempts integer DEFAULT 0 NOT NULL,
+    research_next_attempt_at timestamp without time zone,
+    research_started_at timestamp without time zone,
+    research_completed_at timestamp without time zone,
+    research_last_error text,
+    research_fit jsonb,
+    research_review_outcome character varying(20),
+    research_review_reason text,
+    research_reviewed_by integer,
+    research_reviewed_at timestamp without time zone,
+    created_via character varying(20) DEFAULT 'human'::character varying NOT NULL,
+    CONSTRAINT chk_prospect_created_via CHECK (((created_via)::text = ANY ((ARRAY['human'::character varying, 'agent'::character varying, 'system'::character varying])::text[]))),
+    CONSTRAINT chk_prospect_research_flag_source CHECK (((research_flag_source IS NULL) OR ((research_flag_source)::text = ANY ((ARRAY['intake'::character varying, 'extension'::character varying, 'manual'::character varying, 'agent'::character varying])::text[])))),
+    CONSTRAINT chk_prospect_research_review_outcome CHECK (((research_review_outcome IS NULL) OR ((research_review_outcome)::text = ANY ((ARRAY['approved'::character varying, 'rejected'::character varying])::text[])))),
+    CONSTRAINT chk_prospect_research_status CHECK (((research_status IS NULL) OR ((research_status)::text = ANY ((ARRAY['queued'::character varying, 'researching'::character varying, 'ready_for_review'::character varying, 'failed'::character varying, 'reviewed'::character varying])::text[])))),
     CONSTRAINT chk_prospect_revisit_disposition CHECK (((revisit_disposition IS NULL) OR (revisit_disposition = ANY (ARRAY['kill'::text, 'long_term'::text, 'unable_to_decide'::text]))))
 );
 
@@ -12636,6 +12717,13 @@ ALTER TABLE ONLY public.agent_proposals ALTER COLUMN id SET DEFAULT nextval('pub
 
 
 --
+-- Name: ai_kill_switch_log id; Type: DEFAULT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ai_kill_switch_log ALTER COLUMN id SET DEFAULT nextval('public.ai_kill_switch_log_id_seq'::regclass);
+
+
+--
 -- Name: ai_processing_log id; Type: DEFAULT; Schema: public; Owner: -
 --
 
@@ -14055,11 +14143,27 @@ ALTER TABLE ONLY public.agent_proposals
 
 
 --
+-- Name: ai_budget_alerts ai_budget_alerts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ai_budget_alerts
+    ADD CONSTRAINT ai_budget_alerts_pkey PRIMARY KEY (org_id, user_id, day);
+
+
+--
 -- Name: org_credentials ai_credentials_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
 ALTER TABLE ONLY public.org_credentials
     ADD CONSTRAINT ai_credentials_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: ai_kill_switch_log ai_kill_switch_log_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ai_kill_switch_log
+    ADD CONSTRAINT ai_kill_switch_log_pkey PRIMARY KEY (id);
 
 
 --
@@ -14076,6 +14180,14 @@ ALTER TABLE ONLY public.ai_processing_log
 
 ALTER TABLE ONLY public.ai_token_usage
     ADD CONSTRAINT ai_token_usage_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: ai_user_budgets ai_user_budgets_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ai_user_budgets
+    ADD CONSTRAINT ai_user_budgets_pkey PRIMARY KEY (org_id, user_id);
 
 
 --
@@ -16801,6 +16913,13 @@ CREATE INDEX idx_agent_proposals_org_user ON public.agent_proposals USING btree 
 --
 
 CREATE INDEX idx_agent_proposals_user_pending ON public.agent_proposals USING btree (user_id, status) WHERE ((status)::text = 'pending'::text);
+
+
+--
+-- Name: idx_ai_kill_switch_log_org; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_ai_kill_switch_log_org ON public.ai_kill_switch_log USING btree (org_id, changed_at DESC);
 
 
 --
@@ -19772,10 +19891,24 @@ CREATE INDEX idx_prospects_owner ON public.prospects USING btree (org_id, owner_
 
 
 --
+-- Name: idx_prospects_research_due; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_prospects_research_due ON public.prospects USING btree (research_next_attempt_at) WHERE (((research_status)::text = 'queued'::text) AND (deleted_at IS NULL));
+
+
+--
 -- Name: idx_prospects_research_meta_provider; Type: INDEX; Schema: public; Owner: -
 --
 
 CREATE INDEX idx_prospects_research_meta_provider ON public.prospects USING gin (research_meta);
+
+
+--
+-- Name: idx_prospects_research_owner; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_prospects_research_owner ON public.prospects USING btree (org_id, owner_id, research_status) WHERE ((research_status IS NOT NULL) AND (deleted_at IS NULL));
 
 
 --
@@ -21990,6 +22123,22 @@ ALTER TABLE ONLY public.agent_proposals
 
 
 --
+-- Name: ai_budget_alerts ai_budget_alerts_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ai_budget_alerts
+    ADD CONSTRAINT ai_budget_alerts_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.organizations(id) ON DELETE CASCADE;
+
+
+--
+-- Name: ai_budget_alerts ai_budget_alerts_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ai_budget_alerts
+    ADD CONSTRAINT ai_budget_alerts_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
+
+
+--
 -- Name: org_credentials ai_credentials_created_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -22011,6 +22160,22 @@ ALTER TABLE ONLY public.org_credentials
 
 ALTER TABLE ONLY public.org_credentials
     ADD CONSTRAINT ai_credentials_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
+
+
+--
+-- Name: ai_kill_switch_log ai_kill_switch_log_changed_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ai_kill_switch_log
+    ADD CONSTRAINT ai_kill_switch_log_changed_by_fkey FOREIGN KEY (changed_by) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: ai_kill_switch_log ai_kill_switch_log_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ai_kill_switch_log
+    ADD CONSTRAINT ai_kill_switch_log_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.organizations(id) ON DELETE CASCADE;
 
 
 --
@@ -22059,6 +22224,30 @@ ALTER TABLE ONLY public.ai_token_usage
 
 ALTER TABLE ONLY public.ai_token_usage
     ADD CONSTRAINT ai_token_usage_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id);
+
+
+--
+-- Name: ai_user_budgets ai_user_budgets_org_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ai_user_budgets
+    ADD CONSTRAINT ai_user_budgets_org_id_fkey FOREIGN KEY (org_id) REFERENCES public.organizations(id) ON DELETE CASCADE;
+
+
+--
+-- Name: ai_user_budgets ai_user_budgets_updated_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ai_user_budgets
+    ADD CONSTRAINT ai_user_budgets_updated_by_fkey FOREIGN KEY (updated_by) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: ai_user_budgets ai_user_budgets_user_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.ai_user_budgets
+    ADD CONSTRAINT ai_user_budgets_user_id_fkey FOREIGN KEY (user_id) REFERENCES public.users(id) ON DELETE CASCADE;
 
 
 --
@@ -25771,6 +25960,22 @@ ALTER TABLE ONLY public.prospects
 
 
 --
+-- Name: prospects prospects_research_flagged_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.prospects
+    ADD CONSTRAINT prospects_research_flagged_by_fkey FOREIGN KEY (research_flagged_by) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
+-- Name: prospects prospects_research_reviewed_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.prospects
+    ADD CONSTRAINT prospects_research_reviewed_by_fkey FOREIGN KEY (research_reviewed_by) REFERENCES public.users(id) ON DELETE SET NULL;
+
+
+--
 -- Name: rule_violations rule_violations_execution_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -27412,5 +27617,5 @@ CREATE POLICY whatsapp_sessions_org_isolation ON public.whatsapp_sessions USING 
 -- PostgreSQL database dump complete
 --
 
-\unrestrict bASRwSChNJxS1F0BA8ayg8QMskbQeSeZMdf54cuCZbMJ3symowuSfLt0lgZkiT5
+\unrestrict cwUnHIHyDlcJhYgq77zytULiotmlownl2dxwnFhlONQJpK6U7Bn8180bdncSQrN
 

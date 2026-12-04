@@ -29,6 +29,11 @@
 //       banned_phrasings:     string[]
 //       required_disclaimers: string[]
 //     }
+//     agent_research: {                  // ORG ONLY (stripped from campaign
+//       connection_note_max: int|null    // overrides). Max characters in a
+//     }                                  // LinkedIn connection note Claude
+//                                        // saves via MCP. null = default 200;
+//                                        // values above 300 are clamped to 300.
 //   }
 //
 //   Product = { name: string, one_liner: string }
@@ -350,6 +355,33 @@ function cleanRecencyDays(v) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Agent research (2026_148): limits on what Claude may save through the MCP
+// write tools. Deliberately separate from outreach_caps.linkedin — those caps
+// (default 280 in OutreachValidator) govern the server-side outreach skill;
+// changing them must not loosen or tighten what the agent is held to.
+// The default and ceiling live here so the MCP checks (agentChecks.js) and
+// the admin settings screen read the same numbers.
+// ─────────────────────────────────────────────────────────────────────────────
+const DEFAULT_CONNECTION_NOTE_MAX = 200;
+const MAX_CONNECTION_NOTE_MAX     = 300;
+
+function cleanAgentResearch(input) {
+  const c = (input && typeof input === 'object' && !Array.isArray(input)) ? input : {};
+  const n = posInt(c.connection_note_max);
+  // Clamped rather than dropped, like cleanRecencyDays: an admin who types 400
+  // gets the ceiling, not a silent fall back to the default.
+  return {
+    connection_note_max: n == null ? null : Math.min(n, MAX_CONNECTION_NOTE_MAX),
+  };
+}
+
+// The limit to enforce for an org, from its raw or sanitized prospecting_config.
+function resolveConnectionNoteMax(orgConfig) {
+  const v = cleanAgentResearch(orgConfig && orgConfig.agent_research).connection_note_max;
+  return v == null ? DEFAULT_CONNECTION_NOTE_MAX : v;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Target Criteria (P3). A `targeting` block = { filters:[], prioritizers:[] }.
 // Each criterion references a catalog signal by `signal_key` and carries a
 // predicate ({ operator, value }) + optional per-function scoping. SHAPE-only
@@ -495,6 +527,9 @@ function sanitizeOrgConfig(input) {
     targeting:         cleanTargeting(c.targeting),
     // Sequence edit/reorder propagation to in-flight enrollments. Default 'live'.
     sequence_edit_propagation: cleanEditPropagation(c.sequence_edit_propagation),
+    // Limits for Claude's MCP writes (2026_148). Org only — see
+    // sanitizeCampaignConfig. Without this line every admin save would drop it.
+    agent_research:    cleanAgentResearch(c.agent_research),
   };
   // AI master switch (org "enabled" axis). Preserve it through sanitisation so a
   // later config save doesn't drop the seeded/admin-set value. Only carried when
@@ -514,7 +549,11 @@ function sanitizeOrgConfig(input) {
 function sanitizeCampaignConfig(input) {
   // Reuse the org sanitizer — identical shape, same validation. The
   // semantics ("empty array means inherit") live in buildOrgContext.
-  return sanitizeOrgConfig(input);
+  const out = sanitizeOrgConfig(input);
+  // agent_research is an org-wide setting; a campaign can't override it, so
+  // don't store a copy that nothing reads.
+  delete out.agent_research;
+  return out;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -583,4 +622,12 @@ module.exports = {
   cleanTargetingCriterion,
   TARGETING_ROLES,
   TARGETING_OPERATORS,
+  // Agent research (2026_148) — read by services/agentResearch and the
+  // MCP get_drafting_rules tool. SIGNAL_KEY_RE is shared so agent signal keys
+  // follow the same rule as signal_defs.key and targeting criteria.
+  cleanAgentResearch,
+  resolveConnectionNoteMax,
+  DEFAULT_CONNECTION_NOTE_MAX,
+  MAX_CONNECTION_NOTE_MAX,
+  SIGNAL_KEY_RE,
 };

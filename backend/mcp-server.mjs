@@ -51,6 +51,9 @@ const CampaignAccess = require('./services/CampaignAccess');
 // MCP path bypasses that middleware, so write tools re-check it explicitly.
 const requireModule = require('./middleware/requireModule.middleware');
 const moduleAccess  = require('./services/moduleAccess.service');
+// Agent research (2026_148): Claude researches and drafts on the rep's plan;
+// these tools only read, store and check. Shared with the GoWarm screens.
+const AgentResearchService = require('./services/agentResearch/AgentResearchService');
 
 const AUTHKIT_DOMAIN = (process.env.AUTHKIT_DOMAIN || '').replace(/\/$/, '');
 const MCP_RESOURCE_URL = process.env.MCP_RESOURCE_URL || 'https://gowarmcrm.com/mcp';
@@ -295,8 +298,16 @@ function setCors(res) {
 }
 
 // ── Build a fresh MCP server per request (stateless), scoped to the actor ──────
+// TEMPORARY (agent research trial): the names — never the values — of the
+// token's claims, so we can see which claim carries the MCP client's identity
+// (client_id / azp / other) before storing it on research rows. Remove once
+// account_research.mcp_client is wired to the right claim.
+function claimNames(auth) {
+  return auth && typeof auth === 'object' ? Object.keys(auth).sort().join(',') : '';
+}
+
 async function buildServer(auth) {
-  const server = new McpServer({ name: 'gowarmcrm', version: '0.4.0' });
+  const server = new McpServer({ name: 'gowarmcrm', version: '0.5.0' });
   const actor = await getActor(auth);
 
   // One log line per tool call. /mcp traffic is otherwise invisible in
@@ -313,7 +324,7 @@ async function buildServer(auth) {
     } finally {
       console.log(
         `[mcp:call] tool=${name} user=${actor?.userId ?? 'unknown'} org=${actor?.orgId ?? 'unknown'} ` +
-        `result=${outcome} ms=${Date.now() - started}`
+        `result=${outcome} ms=${Date.now() - started} claims=${claimNames(auth)}`
       );
     }
   });
@@ -1009,8 +1020,93 @@ async function buildServer(auth) {
     },
   );
 
-  // --- WRITE TIER (next pass): add_prospects, generate_drafts,
-  //     execute_prospecting_campaign (preview/approval-first — these send). ---
+  // ── Agent research: read tools (2026_148) ─────────────────────────────────────
+  // Claude researches companies and drafts outreach on the rep's own plan;
+  // GoWarm only stores and checks. These two reads come first in that flow:
+  // what GoWarm already knows about the company, and the rules anything Claude
+  // saves will be checked against. Both re-check the Prospecting module, as
+  // every REST route serving this data does (the MCP path skips that
+  // middleware); fail closed.
+  tool(
+    'get_account_context',
+    {
+      title: 'Get account context (before researching a company)',
+      description:
+        'Call this FIRST when asked to research a company. Returns what GoWarm already has: the account (matched by domain, or by account_id), ' +
+        'its approved and pending research with sources and signals, signals already published on the account, ' +
+        'every prospect at the company whatever the owner (with contacted / enrolled / owner flags — do not approach someone already being worked), ' +
+        'CRM contacts and deals. If several accounts match, it returns candidates and you must call again with account_id. ' +
+        'If none match, the company is new to GoWarm. Pass domain or account_id; company_name is only a fallback when the domain finds nothing.',
+      inputSchema: {
+        domain: z.string().trim().min(1).max(500).optional()
+          .describe("The company's website domain, e.g. smartling.com (a URL is fine; it is normalised)."),
+        account_id: z.number().int().positive().optional()
+          .describe('A GoWarm account id, e.g. from a previous ambiguous result.'),
+        company_name: z.string().trim().min(1).max(255).optional()
+          .describe('Exact company name; used only if the domain matches no account (finds name-only placeholder accounts).'),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async ({ domain, account_id, company_name }) => {
+      if (!actor) return fail('No GoWarmCRM user found for this session.');
+      if (!domain && !account_id) return fail('Pass domain (e.g. smartling.com) or account_id.');
+      try {
+        if (!(await hasProspectingModule(actor))) {
+          return fail('The Prospecting module is not enabled for this user or org.');
+        }
+        const out = await AgentResearchService.getAccountContext({
+          actor, accountId: account_id || null, domain: domain || null, companyName: company_name || null,
+        });
+        if (!out.ok) return fail(out.message);
+        delete out.ok;   // the MCP result's isError already says this
+        return ok(out);
+      } catch (err) {
+        console.error('[mcp:get_account_context]', err.message);
+        return fail('Failed to load the account context.');
+      }
+    },
+  );
+
+  tool(
+    'get_drafting_rules',
+    {
+      title: 'Get drafting and research rules',
+      description:
+        'Call before writing research or messages. Returns the rules GoWarm checks everything you save against: ' +
+        'connection-note and post-accept length limits, banned phrases (built-in plus org/campaign/rep), required disclaimers, ' +
+        "the org's pitch, products, value props, personas, case studies and competitors, the approach roles, LinkedIn status rules, " +
+        'source rules, and the signal catalog with the value shape each signal expects. ' +
+        'Pass campaign_id to apply that campaign\'s overrides (you must be able to view the campaign).',
+      inputSchema: {
+        campaign_id: z.number().int().positive().optional()
+          .describe('Optional campaign whose overrides apply (from list_campaigns).'),
+      },
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async ({ campaign_id }) => {
+      if (!actor) return fail('No GoWarmCRM user found for this session.');
+      try {
+        if (!(await hasProspectingModule(actor))) {
+          return fail('The Prospecting module is not enabled for this user or org.');
+        }
+        // Subordinates only matter for campaign read access (managers can view
+        // their reports' campaigns, as in the UI).
+        const subordinateIds = campaign_id ? await safeSubordinates(actor.orgId, actor.userId) : [];
+        const out = await AgentResearchService.getDraftingRules({
+          actor, campaignId: campaign_id || null, subordinateIds,
+        });
+        if (!out.ok) return fail(out.message);
+        delete out.ok;   // the MCP result's isError already says this
+        return ok(out);
+      } catch (err) {
+        console.error('[mcp:get_drafting_rules]', err.message);
+        return fail('Failed to load the drafting rules.');
+      }
+    },
+  );
+
+  // --- Agent research WRITE TIER (Phase 3): upsert_account_research,
+  //     upsert_prospect, save_prospect_drafts, add_prospects_to_campaign. ---
 
   return server;
 }

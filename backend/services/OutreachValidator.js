@@ -81,6 +81,15 @@ const LINKEDIN_CAPS = {
   default:            280,
 };
 
+// Sequence steps name the post-accept intent 'post_accept_message'
+// (PersonalizationDispatcher.LINKEDIN_INTENTS), but the caps above — and the
+// org/user/campaign overrides the admin screen saves under
+// outreach_caps.linkedin — are keyed 'post_accept'. Without this alias the
+// lookup missed both and post-accept drafts were held to the 280 default
+// instead of 1000 (or the configured override). Every other intent's name
+// already matches its cap key.
+const LINKEDIN_CAP_KEY = { post_accept_message: 'post_accept' };
+
 // ── Steps 1.2 + 1.3 guards ───────────────────────────────────────────────
 // Comments and reactions are background only: their words never appear in
 // outreach. Five words in a row is long enough to skip common phrases ("in
@@ -243,8 +252,9 @@ function validateOutreach(output, opts = {}) {
     );
   } else if (channel === 'linkedin') {
     const li  = (out.linkedin && typeof out.linkedin === 'object') ? out.linkedin : {};
-    const cap = (capsCfg.linkedin && capsCfg.linkedin[intent])
-                || LINKEDIN_CAPS[intent] || LINKEDIN_CAPS.default;
+    const capKey = LINKEDIN_CAP_KEY[intent] || intent;
+    const cap = (capsCfg.linkedin && capsCfg.linkedin[capKey])
+                || LINKEDIN_CAPS[capKey] || LINKEDIN_CAPS.default;
 
     const body = typeof li.body === 'string' ? li.body : '';
     // Trust the measured length, not the model's self-reported character_count.
