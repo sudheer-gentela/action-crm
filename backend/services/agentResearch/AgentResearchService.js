@@ -184,6 +184,13 @@ async function findAccounts({ orgId, accountId = null, domain = null, companyNam
   return { matchedBy: null, domain: norm, accounts: [] };
 }
 
+// The run id is only the grouping key; each run already nests its own rows.
+function withoutRunId(row) {
+  const out = { ...row };
+  delete out.account_research_id;
+  return out;
+}
+
 // ── Research for one account: approved + pending runs with sources/signals ──
 async function loadAccountResearch(orgId, accountId, exec = db) {
   const runs = (await exec.query(
@@ -238,8 +245,8 @@ async function loadAccountResearch(orgId, accountId, exec = db) {
       mcp_client: run.mcp_client,
       reviewed_at: run.reviewed_at,
       reviewed_by: fullName(run.reviewed_first, run.reviewed_last),
-      sources: sources.filter(s => s.account_research_id === run.id).map(({ account_research_id, ...s }) => s),
-      signals: signals.filter(s => s.account_research_id === run.id).map(({ account_research_id, ...s }) => s),
+      sources: sources.filter(s => s.account_research_id === run.id).map(withoutRunId),
+      signals: signals.filter(s => s.account_research_id === run.id).map(withoutRunId),
     };
   };
 
@@ -295,14 +302,28 @@ async function getAccountContext({ actor, accountId = null, domain = null, compa
   if (match.error) return { ok: false, message: match.error };
 
   if (match.accounts.length === 0) {
+    // A domain miss alone doesn't make the company new: placeholder accounts
+    // created from a name (needs_domain_review) carry no usable domain, so
+    // only the name finds them — and the first write would then upgrade the
+    // placeholder, prospects and all. Seen live on Breezeway (2026-12-07):
+    // "new to GoWarm" while its CEO had been contacted a week earlier.
+    const nameChecked = !!(typeof companyName === 'string' && companyName.trim());
+    let note;
+    if (accountId) {
+      note = `Account ${accountId} was not found in your org.`;
+    } else if (!nameChecked) {
+      note = `No account has the domain ${match.domain}. That does not mean the company is new: accounts created from a ` +
+             `name only have no domain yet. Call get_account_context again with company_name before treating it as new.`;
+    } else {
+      note = 'No account in GoWarm matches this domain or name. It is new to GoWarm; upsert_account_research will create the account.';
+    }
     return {
       ok: true,
       found: false,
       matched_by: null,
       domain: match.domain,
-      note: accountId
-        ? `Account ${accountId} was not found in your org.`
-        : 'No account in GoWarm matches this company. It is new to GoWarm; upsert_account_research will create the account.',
+      name_checked: accountId ? undefined : nameChecked,
+      note,
       // Prospects can exist without an account link; still check them so the
       // rep doesn't re-approach someone already contacted.
       prospects: match.domain ? await loadProspects({ orgId, accountId: null, domain: match.domain }) : [],

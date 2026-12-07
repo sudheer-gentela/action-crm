@@ -68,9 +68,9 @@ const RESOURCE_PATH  = new URL(MCP_RESOURCE_URL).pathname; // /mcp
 // RFC 9728 §3.1 builds the metadata URL by inserting the well-known path
 // between the host and the resource's path, so https://gowarmcrm.com/mcp
 // resolves to .../.well-known/oauth-protected-resource/mcp. That is the URL we
-// name in the challenge. PRM_URL (the bare root) stays served as well, because
-// older MCP clients probe it directly instead of following WWW-Authenticate.
-const PRM_URL           = `${PUBLIC_ORIGIN}/.well-known/oauth-protected-resource`;
+// name in the challenge. The bare root (/.well-known/oauth-protected-resource)
+// stays served as well — see prmPaths below — because older MCP clients probe
+// it directly instead of following WWW-Authenticate.
 const PRM_URL_CANONICAL = `${PUBLIC_ORIGIN}/.well-known/oauth-protected-resource${RESOURCE_PATH}`;
 
 const JWKS = createRemoteJWKSet(new URL(`${AUTHKIT_DOMAIN}/oauth2/jwks`));
@@ -1036,14 +1036,15 @@ async function buildServer(auth) {
         'its approved and pending research with sources and signals, signals already published on the account, ' +
         'every prospect at the company whatever the owner (with contacted / enrolled / owner flags — do not approach someone already being worked), ' +
         'CRM contacts and deals. If several accounts match, it returns candidates and you must call again with account_id. ' +
-        'If none match, the company is new to GoWarm. Pass domain or account_id; company_name is only a fallback when the domain finds nothing.',
+        'Pass domain AND company_name (or account_id): the name finds placeholder accounts that have no domain yet, so a domain-only miss ' +
+        'does not mean the company is new — the result says name_checked. Only when neither matches is the company new to GoWarm.',
       inputSchema: {
         domain: z.string().trim().min(1).max(500).optional()
           .describe("The company's website domain, e.g. smartling.com (a URL is fine; it is normalised)."),
         account_id: z.number().int().positive().optional()
           .describe('A GoWarm account id, e.g. from a previous ambiguous result.'),
         company_name: z.string().trim().min(1).max(255).optional()
-          .describe('Exact company name; used only if the domain matches no account (finds name-only placeholder accounts).'),
+          .describe('Exact company name. Always pass it with domain: used when the domain matches no account, to find name-only placeholder accounts.'),
       },
       annotations: { readOnlyHint: true, openWorldHint: false },
     },

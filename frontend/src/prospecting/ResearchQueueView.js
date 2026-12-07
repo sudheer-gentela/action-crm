@@ -1075,7 +1075,9 @@ function ProspectCard({ prospect, onApprove, onApproveAccountOnly, onDisqualify,
                 </span>
               )}
               <LinkedinLink p={prospect} />
-              {prospect.linkedinStatus === 'search' && (
+              {/* Hidden once a profile URL is on the record — 2026_149 then
+                  marks it verified, and an older row shouldn't nag. */}
+              {prospect.linkedinStatus === 'search' && !/linkedin\.com\/in\//i.test(prospect.linkedinUrl || '') && (
                 <span style={{ fontSize: 11, color: '#92400e' }}>
                   Claude couldn't confirm their profile — set the LinkedIn URL before adding them to a campaign.
                 </span>

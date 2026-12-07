@@ -255,16 +255,20 @@ function ProspectRow({ p }) {
   );
 }
 
-// 'verified' = Claude found the /in/ profile; 'search' = it couldn't, and
-// left a LinkedIn search for the rep to run (such prospects aren't added to
-// campaigns until the profile is set).
+// 'verified' = an /in/ profile is known; 'search' = Claude couldn't confirm
+// one and left a LinkedIn search for the rep to run (such prospects aren't
+// added to campaigns until the profile is set).
+// A profile URL wins over the status: since 2026_149 setting the URL flips
+// 'search' to 'verified' in the DB, but a row loaded before that (or a
+// screen that hasn't refetched) must not keep telling the rep to search.
+const PROFILE_RE = /^https?:\/\/([a-z0-9-]+\.)*linkedin\.com\/in\/[^/?#\s]+/i;
 export function LinkedinLink({ p }) {
   const status = p.linkedin_status ?? p.linkedinStatus;
   const profile = p.linkedin_url ?? p.linkedinUrl;
   const search = p.linkedin_search_url ?? p.linkedinSearchUrl;
   const stop = (e) => e.stopPropagation();
   const ok = (u) => typeof u === 'string' && /^https?:\/\//i.test(u);
-  if (status === 'verified' && ok(profile)) {
+  if ((status === 'verified' || status === 'search') && typeof profile === 'string' && PROFILE_RE.test(profile)) {
     return <a href={profile} target="_blank" rel="noopener noreferrer" onClick={stop} style={{ fontSize: 11, color: '#0a66c2' }}>LinkedIn ✓</a>;
   }
   if (status === 'search') {
