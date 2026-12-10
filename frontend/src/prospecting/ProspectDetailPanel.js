@@ -19,6 +19,7 @@ import ProspectPhonesPanel from './ProspectPhonesPanel';
 import CustomFieldsPanel from '../customfields/CustomFieldsPanel';
 import ProspectHistoryTab from './ProspectHistoryTab';
 import ResearchReviewBar from './ResearchReviewBar';
+import { openAccount } from './openAccount';
 
 // ── Migrated-history availability (Mongo migration preview) ─────────────────
 // The History tab surfaces migrated Mongo interaction data, which only exists
@@ -1179,7 +1180,16 @@ function ProspectDetailPanel({ prospectId, initialTab, onClose, onUpdate, onOpen
 
               {prospect.account && (
                 <div className="pv-linked-entity">
-                  🏢 Linked Account: <strong>{prospect.account.name}</strong>
+                  🏢 Linked Account:{' '}
+                  {/* Opens the account (research from Claude, signals, deals). */}
+                  <button
+                    type="button"
+                    onClick={() => openAccount(prospect.account.id)}
+                    title="Open this account"
+                    style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', font: 'inherit', fontWeight: 700, color: '#1A3A5C', textDecoration: 'underline' }}
+                  >
+                    {prospect.account.name} →
+                  </button>
                 </div>
               )}
               {prospect.linkedContact && (
